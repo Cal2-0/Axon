@@ -1,251 +1,23 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import GraphView from '../components/GraphView';
-import SmartAddressInput, { isValidAddress } from '../components/SmartAddressInput';
+import SmartAddressInput from '../components/SmartAddressInput';
+import { isValidAddress } from '../utils/addressValidation';
 import { downloadWalletPDF } from '../utils/pdfExport';
-import { API_BASE } from '../api/axon';
+import {
+  analyzeAddressFormat,
+  API_BASE,
+  cancelScanJob,
+  getCrossChainHoldings,
+  getWalletApprovals,
+  resolveChain,
+  runFullTaintTrace,
+  scanWallet,
+  startScanJob,
+  streamScanJobEvents,
+} from '../api/axon';
 import { formatINR, formatIndian } from '../utils/indianFormat';
 import TemporalHeatmap from '../components/TemporalHeatmap';
-
-// ─── DEMO PROFILES ─────────────────────────────────────────────────────────
-const DEMO_PROFILES = {
-  '0x098B716B8Aaf21512996dC57EB0615e2383E2f96': {
-    shortName: 'Ronin Bridge Exploiter',
-    tag: 'CRITICAL',
-    identity: {
-      address: '0x098B716B8Aaf21512996dC57EB0615e2383E2f96',
-      ens: null, label: 'Ronin Bridge Exploiter', tag: 'HACKER',
-      firstSeen: '2022-03-23', lastSeen: '2024-11-14', ethBalance: '0.0412',
-      totalReceived: '173,600 ETH', totalSent: '173,598 ETH', txCount: 4821,
-      uniqueCounterparties: 312, walletAgeDays: 991, totalVolumeUSD: '$622,000,000',
-    },
-    risk: {
-      score: 97, label: 'CRITICAL', mlClassification: 'Anomaly', anomalyScore: 94,
-      factors: [
-        { penalty: 40, icon: '🔴', reason: 'Direct interaction with Tornado Cash mixer contracts' },
-        { penalty: 25, icon: '🔴', reason: 'Address flagged by OFAC sanctions list (SDN)' },
-        { penalty: 20, icon: '🟠', reason: 'Source of $622M Ronin Bridge exploit (2022-03-23)' },
-        { penalty: 8,  icon: '🟡', reason: 'Abnormal transaction velocity — 847 txns in 72hrs' },
-        { penalty: 4,  icon: '🟡', reason: 'Interaction with multiple known money mule wallets' },
-      ],
-    },
-    graph: {
-      nodes: [
-        { id: '0x098B71', label: '0x098B...', type: 'hacker', risk: 97 },
-        { id: '0xTornado1', label: 'Tornado Cash', type: 'mixer', risk: 95 },
-        { id: '0xTornado2', label: 'Tornado Cash 2', type: 'mixer', risk: 95 },
-        { id: '0xBinance1', label: 'Binance Hot', type: 'exchange', risk: 5 },
-        { id: '0xMule1', label: 'Mule #1', type: 'suspect', risk: 78 },
-        { id: '0xMule2', label: 'Mule #2', type: 'suspect', risk: 82 },
-        { id: '0xMule3', label: 'Mule #3', type: 'suspect', risk: 71 },
-        { id: '0xRonin', label: 'Ronin Bridge', type: 'victim', risk: 30 },
-        { id: '0xHuobi1', label: 'Huobi Deposit', type: 'exchange', risk: 10 },
-      ],
-      edges: [
-        { source: '0xRonin', target: '0x098B71' }, { source: '0x098B71', target: '0xTornado1' },
-        { source: '0x098B71', target: '0xTornado2' }, { source: '0x098B71', target: '0xMule1' },
-        { source: '0x098B71', target: '0xMule2' }, { source: '0xMule1', target: '0xBinance1' },
-        { source: '0xMule2', target: '0xHuobi1' }, { source: '0xMule3', target: '0xTornado1' },
-        { source: '0x098B71', target: '0xMule3' },
-      ],
-    },
-    osint: {
-      summary: 'High-confidence attribution. Subject linked to Lazarus Group (DPRK state-sponsored APT) via GitHub account patterns and Reddit alias discovery.',
-      githubMentions: [
-        { source: 'github.com', username: 'anon_eth_researcher', content: 'Traced $622M Ronin hack to 0x098B... via chain analysis', date: '2022-03-24', confidence: 91 },
-        { source: 'github.com', username: 'defi_watchdog', content: 'OFAC sanctioned address — Lazarus Group confirmed', date: '2022-04-15', confidence: 88 },
-      ],
-      redditMentions: [
-        { subreddit: 'r/ethfinance', post: 'Ronin hacker address identified — 0x098B716B...', upvotes: 4821, date: '2022-03-24' },
-        { subreddit: 'r/CryptoCurrency', post: 'How investigators traced the Ronin Bridge exploiter', upvotes: 12300, date: '2022-04-02' },
-      ],
-      aliases: ['lazarus_eth', 'ronin_exploiter', 'dprk_operator_7'],
-      walletMentions: [
-        { platform: 'Etherscan', label: 'Ronin Bridge Exploiter', verified: true },
-        { platform: 'OFAC SDN List', label: 'Sanctioned Entity — Lazarus Group', verified: true },
-        { platform: 'Chainalysis KYT', label: 'High Risk — State Sponsored Hacker', verified: true },
-        { platform: 'TRM Labs', label: 'DPRK-linked wallet', verified: true },
-      ],
-    },
-    exchange: {
-      detected: true,
-      findings: [
-        { exchange: 'Binance', address: '0x28C6...', confidence: 87, type: 'Deposit', volumeETH: '8,200', date: '2022-04-01', status: 'FLAGGED' },
-        { exchange: 'Huobi', address: '0x1D2E...', confidence: 74, type: 'Deposit', volumeETH: '6,100', date: '2022-04-05', status: 'FLAGGED' },
-        { exchange: 'OKX', address: '0x9F3A...', confidence: 61, type: 'Deposit Attempt', volumeETH: '3,400', date: '2022-04-12', status: 'BLOCKED' },
-      ],
-      cashOutEvents: 2, totalCashOutUSD: '$52,400,000',
-      summary: 'Subject attempted to cash out through 3 exchanges. 2 successful deposits (Binance, Huobi). OKX deposit blocked after KYT alert triggered.',
-    },
-    mixer: {
-      detected: true,
-      findings: [
-        { mixer: 'Tornado Cash (0.1 ETH)', txCount: 1840, totalETH: '184.0', firstUse: '2022-03-25', lastUse: '2022-07-14', risk: 'CRITICAL' },
-        { mixer: 'Tornado Cash (1 ETH)',   txCount: 620,  totalETH: '620.0', firstUse: '2022-03-26', lastUse: '2022-08-03', risk: 'CRITICAL' },
-        { mixer: 'Tornado Cash (10 ETH)',  txCount: 284,  totalETH: '2840.0',firstUse: '2022-03-28', lastUse: '2022-09-11', risk: 'CRITICAL' },
-        { mixer: 'Tornado Cash (100 ETH)', txCount: 96,   totalETH: '9600.0',firstUse: '2022-04-01', lastUse: '2022-10-22', risk: 'CRITICAL' },
-      ],
-      bridgeActivity: [
-        { bridge: 'Avalanche Bridge', volumeUSD: '$12,300,000', date: '2022-04-08' },
-        { bridge: 'Wormhole', volumeUSD: '$8,700,000', date: '2022-04-21' },
-      ],
-      launderingIndicators: [
-        'Structuring: consistent 0.1 ETH denominations to evade detection thresholds',
-        'Layering: 4-hop chain observed before exchange deposit',
-        'Integration: funds integrated via NFT purchases and DeFi liquidity positions',
-        'OFAC-sanctioned mixer contracts (Tornado Cash) used 2,840 times',
-      ],
-      totalMixedETH: '13,244 ETH (~$44.6M)',
-    },
-  },
-
-  '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045': {
-    shortName: 'vitalik.eth',
-    tag: 'SAFE',
-    identity: {
-      address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
-      ens: 'vitalik.eth', label: 'Vitalik Buterin (Ethereum Co-founder)', tag: 'PUBLIC FIGURE',
-      firstSeen: '2015-07-30', lastSeen: '2025-06-01', ethBalance: '240.12',
-      totalReceived: '1,245,000 ETH', totalSent: '1,244,760 ETH', txCount: 8742,
-      uniqueCounterparties: 5231, walletAgeDays: 3624, totalVolumeUSD: '$4,200,000,000',
-    },
-    risk: {
-      score: 8, label: 'SAFE', mlClassification: 'Normal', anomalyScore: 3,
-      factors: [
-        { penalty: 4, icon: '🟡', reason: 'High-value transactions above $1M threshold detected' },
-        { penalty: 2, icon: '🟢', reason: 'Minor interactions with privacy-preserving protocols (RailGun donation)' },
-        { penalty: 2, icon: '🟢', reason: 'Wallet age exceeds 8 years — long-term holder pattern' },
-      ],
-    },
-    graph: {
-      nodes: [
-        { id: '0xVitalik', label: 'vitalik.eth', type: 'Unknown Wallet', risk: 8 },
-        { id: '0xGitcoin', label: 'Gitcoin Grants', type: 'Unknown Wallet', risk: 2 },
-        { id: '0xUniV3', label: 'Uniswap V3', type: 'Unknown Wallet', risk: 3 },
-        { id: '0xENS', label: 'ENS Registrar', type: 'Unknown Wallet', risk: 1 },
-        { id: '0xLido', label: 'Lido Staking', type: 'Unknown Wallet', risk: 5 },
-        { id: '0xCharities', label: 'Charity Donations', type: 'Unknown Wallet', risk: 1 },
-        { id: '0xRailgun', label: 'RailGun', type: 'mixer', risk: 40 },
-      ],
-      edges: [
-        { source: '0xVitalik', target: '0xGitcoin' }, { source: '0xVitalik', target: '0xUniV3' },
-        { source: '0xVitalik', target: '0xENS' }, { source: '0xVitalik', target: '0xLido' },
-        { source: '0xVitalik', target: '0xCharities' }, { source: '0xVitalik', target: '0xRailgun' },
-      ],
-    },
-    osint: {
-      summary: 'Publicly known identity. Vitalik Buterin — Ethereum co-founder. Active on social media, GitHub, and governance forums. No suspicious activity detected.',
-      githubMentions: [
-        { source: 'github.com', username: 'vbuterin', content: 'Ethereum Research — EIP proposals & protocol design', date: '2025-05-30', confidence: 99 },
-      ],
-      redditMentions: [
-        { subreddit: 'r/ethereum', post: 'Vitalik donates $100M in SHIB to India COVID relief', upvotes: 38200, date: '2021-05-13' },
-        { subreddit: 'r/ethfinance', post: 'vitalik.eth spotted staking 1000 ETH on Lido', upvotes: 5100, date: '2024-12-14' },
-      ],
-      aliases: ['vbuterin', 'VitalikButerin'],
-      walletMentions: [
-        { platform: 'Etherscan', label: 'Vitalik Buterin', verified: true },
-        { platform: 'ENS', label: 'vitalik.eth', verified: true },
-        { platform: 'Chainalysis KYT', label: 'Low Risk — Public Figure', verified: true },
-      ],
-    },
-    exchange: {
-      detected: true,
-      findings: [
-        { exchange: 'Coinbase', address: '0xa9D1...', confidence: 42, type: 'Withdrawal', volumeETH: '500', date: '2018-01-15', status: 'CLEAR' },
-      ],
-      cashOutEvents: 0, totalCashOutUSD: '$0',
-      summary: 'Minor exchange interaction detected (Coinbase withdrawal, 2018). No suspicious cash-out events.',
-    },
-    mixer: {
-      detected: true,
-      findings: [
-        { mixer: 'RailGun (Privacy Donation)', txCount: 3, totalETH: '100.0', firstUse: '2023-01-15', lastUse: '2023-06-20', risk: 'LOW' },
-      ],
-      bridgeActivity: [],
-      launderingIndicators: ['No structuring patterns detected', 'Public figure — mixer use likely for legitimate privacy purposes'],
-      totalMixedETH: '100 ETH (~$180K)',
-    },
-  },
-
-  '0x3cbded43efdaf0fc77b9c55f6fc9988fcc9b37d9': {
-    shortName: 'FTX Drainer',
-    tag: 'CRITICAL',
-    identity: {
-      address: '0x3cbded43efdaf0fc77b9c55f6fc9988fcc9b37d9',
-      ens: null, label: 'FTX Exchange Drainer (Nov 2022)', tag: 'HACKER',
-      firstSeen: '2022-11-12', lastSeen: '2023-09-30', ethBalance: '2,105.8',
-      totalReceived: '81,300 ETH', totalSent: '79,194 ETH', txCount: 1247,
-      uniqueCounterparties: 89, walletAgeDays: 322, totalVolumeUSD: '$477,000,000',
-    },
-    risk: {
-      score: 93, label: 'CRITICAL', mlClassification: 'Anomaly', anomalyScore: 91,
-      factors: [
-        { penalty: 35, icon: '🔴', reason: 'Wallet drained FTX hot wallets during Chapter 11 bankruptcy filing' },
-        { penalty: 25, icon: '🔴', reason: 'Bulk ETH transfers (>10,000 ETH) within 24-hour window' },
-        { penalty: 18, icon: '🟠', reason: 'Cross-chain bridging to BTC via RenBridge within 48 hours' },
-        { penalty: 10, icon: '🟠', reason: 'On-chain swaps to obscure ERC-20 tokens post-drain' },
-        { penalty: 5,  icon: '🟡', reason: 'Interaction with freshly deployed contract (potential tumbler)' },
-      ],
-    },
-    graph: {
-      nodes: [
-        { id: '0xFTXDr', label: 'FTX Drainer', type: 'hacker', risk: 93 },
-        { id: '0xFTXHot', label: 'FTX Hot Wallet', type: 'victim', risk: 20 },
-        { id: '0xFTXHot2', label: 'FTX Hot Wallet 2', type: 'victim', risk: 20 },
-        { id: '0xRenBr', label: 'RenBridge', type: 'mixer', risk: 65 },
-        { id: '0xSwap1', label: 'DEX Swap #1', type: 'Unknown Wallet', risk: 15 },
-        { id: '0xTumbler', label: 'Not Determined', type: 'suspect', risk: 80 },
-        { id: '0xInter1', label: 'Intermediary #1', type: 'suspect', risk: 72 },
-      ],
-      edges: [
-        { source: '0xFTXHot', target: '0xFTXDr' }, { source: '0xFTXHot2', target: '0xFTXDr' },
-        { source: '0xFTXDr', target: '0xRenBr' }, { source: '0xFTXDr', target: '0xSwap1' },
-        { source: '0xFTXDr', target: '0xTumbler' }, { source: '0xTumbler', target: '0xInter1' },
-      ],
-    },
-    osint: {
-      summary: 'Unknown actor drained FTX exchange wallets during the November 2022 collapse. Estimated $477M extracted. Attribution efforts ongoing — linked to either insider or opportunistic attacker.',
-      githubMentions: [
-        { source: 'github.com', username: 'chainalysis_research', content: 'FTX drainer traced — cross-chain analysis of 0x3cbd...', date: '2022-11-14', confidence: 82 },
-      ],
-      redditMentions: [
-        { subreddit: 'r/CryptoCurrency', post: 'FTX hacked for $477M during bankruptcy — funds being moved', upvotes: 28400, date: '2022-11-12' },
-        { subreddit: 'r/FTX_Official', post: 'Tracking the FTX drainer wallet in real-time', upvotes: 9300, date: '2022-11-13' },
-      ],
-      aliases: ['ftx_drainer', 'ftx_exploiter_2022'],
-      walletMentions: [
-        { platform: 'Etherscan', label: 'FTX Accounts Drainer', verified: true },
-        { platform: 'Chainalysis KYT', label: 'Critical Risk — Exchange Exploit', verified: true },
-        { platform: 'Arkham Intel', label: 'FTX Drainer — Suspected Insider', verified: false },
-      ],
-    },
-    exchange: {
-      detected: false,
-      findings: [],
-      cashOutEvents: 0, totalCashOutUSD: '$0',
-      summary: 'No direct exchange deposits detected. Funds appear to be laundered via cross-chain bridges and DEX swaps.',
-    },
-    mixer: {
-      detected: true,
-      findings: [
-        { mixer: 'RenBridge (cross-chain)', txCount: 14, totalETH: '15,200.0', firstUse: '2022-11-13', lastUse: '2022-12-01', risk: 'CRITICAL' },
-        { mixer: 'Uniswap (DEX swap)', txCount: 43, totalETH: '8,400.0', firstUse: '2022-11-14', lastUse: '2023-03-22', risk: 'HIGH' },
-      ],
-      bridgeActivity: [
-        { bridge: 'RenBridge → BTC', volumeUSD: '$120,000,000', date: '2022-11-13' },
-        { bridge: 'Multichain Bridge', volumeUSD: '$45,000,000', date: '2022-11-28' },
-      ],
-      launderingIndicators: [
-        'Peel chain: systematic small transfers to fresh wallets over weeks',
-        'Cross-chain bridge used within 24hrs of exploit',
-        'DEX swaps to illiquid ERC-20 tokens (potential wash trading)',
-        'Timing: exploit occurred during peak of FTX bankruptcy confusion',
-      ],
-      totalMixedETH: '23,600 ETH (~$42M)',
-    },
-  },
-};
 
 // ─── HELPERS ─────────────────────────────────────────────────────────────
 function CopyButton({ text }) {
@@ -501,49 +273,63 @@ export default function WalletInvestigation({ caseId }) {
   const [reportHash, setReportHash] = useState(null);
   const [isFormatAnalyzing, setIsFormatAnalyzing] = useState(false);
   const [formatAnalysis, setFormatAnalysis] = useState(null);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [scanProgress, setScanProgress] = useState(null);
+  const [activeJobId, setActiveJobId] = useState(null);
+  const [taintModel, setTaintModel] = useState('fifo');
+  const [taintHops, setTaintHops] = useState(3);
+  const [taintResult, setTaintResult] = useState(null);
+  const [taintLoading, setTaintLoading] = useState(false);
+  const [taintTimeMax, setTaintTimeMax] = useState(100);
+  const [approvalsData, setApprovalsData] = useState(null);
+  const [approvalsLoading, setApprovalsLoading] = useState(false);
+  const closeSseRef = useRef(null);
   const location = useLocation();
 
-
   useEffect(() => {
-    const searchParams = new URLSearchParams(location.search);
-    const initialAddress = searchParams.get('address');
-    const deepdive = searchParams.get('deepdive') === 'true';
-    if (initialAddress) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAddress(initialAddress);
-      // eslint-disable-next-line no-use-before-define
-      runAnalysis(initialAddress, deepdive);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.search]);
+    return () => {
+      if (closeSseRef.current) closeSseRef.current();
+    };
+  }, []);
 
-  async function runAnalysis(targetAddress, autoDeepDive = false) {
+  const runAnalysis = useCallback(async (targetAddress, autoDeepDive = false) => {
     if (!targetAddress || !targetAddress.trim()) return;
+    if (closeSseRef.current) {
+      closeSseRef.current();
+      closeSseRef.current = null;
+    }
     setLoading(true);
     setResult(null);
+    setTaintResult(null);
+    setApprovalsData(null);
     setDeepDiveResult(null);
     setCrossChain(null);
     setChainData(null);
-    
+    setScanProgress({ step: 'queued', pct: 5, detail: 'Initializing investigation pipeline...' });
+
     try {
-      const { scanWallet, getCrossChainHoldings, resolveChain } = await import('../api/axon');
-      
       const chainInfo = await resolveChain(targetAddress.trim());
       setChainData(chainInfo);
 
       let profile;
       try {
+        const job = await startScanJob(targetAddress.trim(), 'wallet', 'quick', caseId);
+        setActiveJobId(job.job_id);
+        profile = await new Promise((resolve, reject) => {
+          closeSseRef.current = streamScanJobEvents(job.job_id, {
+            onEvent: (ev) => setScanProgress(ev),
+            onComplete: (res) => resolve(res),
+            onError: (err) => reject(err),
+          });
+        });
+      } catch (sseErr) {
+        if (sseErr?.message?.toLowerCase().includes('cancel')) {
+          throw sseErr;
+        }
         profile = await scanWallet(targetAddress.trim(), caseId);
-      } catch (err) {
-        // Fallback to error profile
-        profile = {
-          identity: { address: targetAddress.trim(), tag: 'EXTERNAL', label: `${chainInfo?.candidates?.[0]?.chain || chainInfo?.chain || 'Data Not Available'} Wallet`, ethBalance: 'N/A', totalVolumeUSD: 'N/A' },
-          risk: { score: 0, label: 'ERROR', mlClassification: 'Data Not Available', anomalyScore: 0, factors: [] },
-          osint: { summary: `Failed to scan address. Error: ${err.message}`, aliases: [], walletMentions: 0 },
-          exchange: { detected: false, findings: [], cashOutEvents: 0, totalCashOutUSD: '$0', summary: 'N/A' },
-          mixer: { detected: false, findings: [], bridgeActivity: [], launderingIndicators: [], totalMixedETH: '0' },
-          graph: { nodes: [], edges: [] }
-        };
+      } finally {
+        setActiveJobId(null);
+        closeSseRef.current = null;
       }
       setResult(profile);
 
@@ -551,21 +337,19 @@ export default function WalletInvestigation({ caseId }) {
         setIsDeepDiveActive(true);
         setDeepDiveStatus('Running full deep scan (1000 txs + Dual-Adversarial Synthesis pipeline)...');
         scanWallet(targetAddress.trim(), caseId, 'deep').then(deepResult => {
-            setDeepDiveResult(deepResult);
-            setIsDeepDiveActive(false);
-            setDeepDiveStatus('');
+          setDeepDiveResult(deepResult);
+          setIsDeepDiveActive(false);
+          setDeepDiveStatus('');
         }).catch(err => {
-            setDeepDiveError(err.message || 'Deep Dive Scan failed. Check API logs.');
-            setIsDeepDiveActive(false);
+          setDeepDiveError(err.message || 'Deep Dive Scan failed. Check API logs.');
+          setIsDeepDiveActive(false);
         });
       }
 
-      // Async fetch cross-chain (single call, was duplicated before)
       getCrossChainHoldings(targetAddress.trim())
         .then(cc => setCrossChain(cc))
         .catch(err => console.error("Cross-chain fetch failed:", err));
 
-      // Use server-side hash if available, otherwise compute client-side
       if (profile.report_metadata && profile.report_metadata.sha256_hash) {
         setReportHash(profile.report_metadata.sha256_hash);
       } else {
@@ -575,16 +359,28 @@ export default function WalletInvestigation({ caseId }) {
           const hashArray = Array.from(new Uint8Array(hashBuffer));
           const docHash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
           setReportHash(docHash);
-        } catch(e) { console.error("Hash err:", e); }
+        } catch (e) {
+          console.error("Hash err:", e);
+        }
       }
-
     } catch (err) {
       console.error(err);
       alert("Failed to fetch wallet analysis from backend.");
     } finally {
       setLoading(false);
     }
-  };
+  }, [caseId]);
+
+  useEffect(() => {
+    const searchParams = new URLSearchParams(location.search);
+    const initialAddress = searchParams.get('address');
+    const deepdive = searchParams.get('deepdive') === 'true';
+    if (initialAddress) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAddress(initialAddress);
+      runAnalysis(initialAddress, deepdive);
+    }
+  }, [location.search, runAnalysis]);
 
   const handleAnalyze = (e) => {
     if (e) e.preventDefault();
@@ -598,7 +394,6 @@ export default function WalletInvestigation({ caseId }) {
     setIsFormatAnalyzing(true);
     setFormatAnalysis(null);
     try {
-      const { analyzeAddressFormat } = await import('../api/axon');
       const info = await analyzeAddressFormat(targetAddress.trim());
       setFormatAnalysis(info);
       setChainData(info);
@@ -617,8 +412,6 @@ export default function WalletInvestigation({ caseId }) {
     setDeepDiveError('');
 
     try {
-      const { scanWallet } = await import('../api/axon');
-      // Full re-scan at depth='deep' — fetches 5000 txs, runs 3-AI pipeline, produces updated score
       const deepResult = await scanWallet(result.identity.address, caseId, 'deep');
       setDeepDiveResult(deepResult);
       setDeepDiveStatus('');
@@ -643,12 +436,18 @@ export default function WalletInvestigation({ caseId }) {
   };
 
   const handleDownloadCoC = async () => {
+    if (isDownloadingPdf) return;
     if (!result || !result.report_metadata || !result.report_metadata.report_id) {
       alert("Report ID not found. Ensure you have run a scan first.");
       return;
     }
-    const reportId = result.report_metadata.report_id;
-    window.open(`${API_BASE}/scan/report/${reportId}/pdf`, "_blank");
+    setIsDownloadingPdf(true);
+    try {
+      const reportId = result.report_metadata.report_id;
+      window.open(`${API_BASE}/scan/report/${reportId}/pdf`, "_blank");
+    } finally {
+      setTimeout(() => setIsDownloadingPdf(false), 1200);
+    }
   };
 
   return (
@@ -726,22 +525,58 @@ export default function WalletInvestigation({ caseId }) {
         />
       )}
 
-      {/* Loading State */}
+      {/* Loading State (Live SSE Telemetry) */}
       {loading && (
-        <div className="glass-panel p-8 space-y-4 animate-fade-in">
-          <div className="text-center text-axon-text-muted mb-6 text-sm font-mono">Running intelligence pipeline...</div>
-          {['Wallet Risk Scorer', 'Transaction Graph Builder', 'OSINT Engine', 'Exchange Attribution', 'Mixer Detector'].map((m, i) => (
-            <div key={m} className="flex items-center gap-4">
-              <div className="w-40 text-xs font-mono text-axon-text-dim truncate">{m}</div>
-              <div className="flex-1 h-1.5 bg-axon-card rounded-full overflow-hidden">
-                <div className="h-full bg-axon-cyan rounded-full" style={{ width: '100%', animation: `slide-loading 1.2s ease-in-out ${i * 0.18}s infinite alternate` }} />
+        <div className="glass-panel p-8 space-y-5 animate-fade-in">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-mono text-white font-bold uppercase tracking-wider">
+                Live Pipeline Telemetry · {scanProgress?.pct ?? 10}%
               </div>
-              <svg className="animate-spin w-3 h-3 text-axon-cyan shrink-0" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-              </svg>
+              <div className="text-xs font-mono text-axon-cyan mt-1">
+                {scanProgress?.detail || 'Running intelligence pipeline...'}
+              </div>
             </div>
-          ))}
+            {activeJobId && (
+              <button
+                type="button"
+                onClick={() => {
+                  cancelScanJob(activeJobId).catch(() => {});
+                  if (closeSseRef.current) closeSseRef.current();
+                  setLoading(false);
+                }}
+                className="px-3 py-1.5 text-xs font-mono bg-red-500/10 border border-red-500/40 text-red-400 rounded hover:bg-red-500 hover:text-white transition-colors"
+              >
+                Cancel Scan
+              </button>
+            )}
+          </div>
+          <div className="w-full h-2 bg-axon-card rounded-full overflow-hidden">
+            <div
+              className="h-full bg-axon-cyan rounded-full transition-all duration-500"
+              style={{ width: `${Math.max(8, scanProgress?.pct ?? 15)}%` }}
+            />
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] font-mono">
+            {[
+              { id: 'identify_chain', label: '1. Chain ID' },
+              { id: 'fetch_and_score', label: '2. Fetch & L1–L5' },
+              { id: 'ai_and_evidence', label: '3. Sign & Synthesis' },
+              { id: 'complete', label: '4. Complete' },
+            ].map((st) => {
+              const active = scanProgress?.step === st.id;
+              return (
+                <div
+                  key={st.id}
+                  className={`px-3 py-2 rounded border ${
+                    active ? 'border-axon-cyan bg-axon-cyan/10 text-axon-cyan' : 'border-axon-border bg-axon-bg text-axon-text-dim'
+                  }`}
+                >
+                  {st.label}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -1544,6 +1379,189 @@ export default function WalletInvestigation({ caseId }) {
                   {item.label}
                 </div>
               ))}
+            </div>
+          </CollapsibleSection>
+
+          {/* ── 8. Forensic Taint Trace, Swaps/Bridges & Approvals Workspace ── */}
+          <CollapsibleSection color="purple" icon="🧬" title="Taint Propagation, Swaps, Bridges & Token Approvals" badge="AXON v3 ENGINE" defaultOpen={false}>
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center gap-3">
+                <select
+                  value={taintModel}
+                  onChange={(e) => setTaintModel(e.target.value)}
+                  className="bg-axon-input border border-axon-border rounded-lg px-3 py-2 text-xs font-mono text-white"
+                >
+                  <option value="fifo">Model: FIFO (Court Standard)</option>
+                  <option value="haircut">Model: Haircut (Proportional)</option>
+                  <option value="poison">Model: Poison (Strict Triage)</option>
+                </select>
+                <select
+                  value={taintHops}
+                  onChange={(e) => setTaintHops(Number(e.target.value))}
+                  className="bg-axon-input border border-axon-border rounded-lg px-3 py-2 text-xs font-mono text-white"
+                >
+                  <option value={2}>Depth: 2 Hops</option>
+                  <option value={3}>Depth: 3 Hops</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={taintLoading}
+                  onClick={async () => {
+                    setTaintLoading(true);
+                    try {
+                      const data = await runFullTaintTrace(result.identity.address, taintModel, taintHops);
+                      setTaintResult(data);
+                      setTaintTimeMax(100);
+                    } finally {
+                      setTaintLoading(false);
+                    }
+                  }}
+                  className="axon-button px-4 py-2 text-xs font-bold bg-axon-purple/15 border-axon-purple/40 text-axon-purple hover:bg-axon-purple hover:text-white"
+                >
+                  {taintLoading ? 'Tracing Hops...' : 'Run Multi-Hop Taint & Swap Trace'}
+                </button>
+                <button
+                  type="button"
+                  disabled={approvalsLoading}
+                  onClick={async () => {
+                    setApprovalsLoading(true);
+                    try {
+                      const ap = await getWalletApprovals(result.identity.address);
+                      setApprovalsData(ap);
+                    } finally {
+                      setApprovalsLoading(false);
+                    }
+                  }}
+                  className="axon-button px-4 py-2 text-xs font-bold bg-axon-cyan/10 border-axon-cyan/40 text-axon-cyan hover:bg-axon-cyan hover:text-black"
+                >
+                  {approvalsLoading ? 'Scanning Approvals...' : 'Scan Token Approvals'}
+                </button>
+              </div>
+
+              {taintResult && (
+                <div className="space-y-4 bg-axon-bg border border-axon-border rounded-xl p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs font-mono text-white">
+                      Model: <span className="text-axon-cyan uppercase">{taintResult.model}</span> · Hops traced: <span className="text-axon-green">{taintResult.total_hops_traced}</span> · Subpoena targets: <span className="text-axon-orange">{taintResult.subpoena_targets?.length || 0}</span> · Swaps: {taintResult.swaps?.length || 0} · Bridges: {taintResult.bridges?.length || 0}
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const headers = ['hop,tx_hash,from,to,asset,amount,taint_pct,tainted_amount,usd_at_ts,basis'];
+                          const lines = (taintResult.flow_table || []).map(r => `${r.hop},${r.tx_hash},${r.from},${r.to},${r.asset},${r.amount},${r.taint_pct},${r.tainted_amount},${r.usd_at_ts ?? ''},${r.basis}`);
+                          const blob = new Blob([[...headers, ...lines].join('\n')], { type: 'text/csv' });
+                          const a = document.createElement('a');
+                          a.href = URL.createObjectURL(blob);
+                          a.download = `taint-${result.identity.address.slice(0, 10)}.csv`;
+                          a.click();
+                        }}
+                        className="axon-button px-2.5 py-1 text-[10px]"
+                      >
+                        Export Flow CSV
+                      </button>
+                    </div>
+                  </div>
+
+                  {taintResult.flow_table && taintResult.flow_table.length > 0 && (() => {
+                    const countLimit = Math.max(1, Math.ceil((taintResult.flow_table.length * taintTimeMax) / 100));
+                    const visibleFlows = taintResult.flow_table.slice(0, countLimit);
+                    return (
+                      <div className="space-y-3">
+                        <div className="flex items-center gap-3 text-xs font-mono text-axon-text-dim">
+                          <span>Time Playback ({visibleFlows.length}/{taintResult.flow_table.length} hops)</span>
+                          <input
+                            type="range"
+                            min={1}
+                            max={100}
+                            value={taintTimeMax}
+                            onChange={(e) => setTaintTimeMax(Number(e.target.value))}
+                            className="flex-1 accent-cyan-400"
+                          />
+                        </div>
+                        <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                          <table className="w-full text-xs font-mono">
+                            <thead>
+                              <tr className="border-b border-axon-border text-left text-axon-text-dim">
+                                <th className="pb-2 pr-3">Hop</th>
+                                <th className="pb-2 pr-3">From → To</th>
+                                <th className="pb-2 pr-3">Asset</th>
+                                <th className="pb-2 pr-3">Amount</th>
+                                <th className="pb-2 pr-3">Taint %</th>
+                                <th className="pb-2 pr-3">USD @ Time</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {visibleFlows.map((row, idx) => (
+                                <tr key={`${row.tx_hash}-${idx}`} className="border-b border-axon-border/40">
+                                  <td className="py-1.5 pr-3 text-axon-cyan">H{row.hop}</td>
+                                  <td className="py-1.5 pr-3 text-white">{row.from.slice(0, 8)}... → {row.to.slice(0, 8)}...</td>
+                                  <td className="py-1.5 pr-3">{row.asset}</td>
+                                  <td className="py-1.5 pr-3">{row.amount}</td>
+                                  <td className="py-1.5 pr-3 text-red-400 font-bold">{row.taint_pct}%</td>
+                                  <td className="py-1.5 pr-3 text-axon-green">{row.usd_at_ts != null ? `$${row.usd_at_ts.toLocaleString()}` : 'N/A'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {taintResult.subpoena_targets && taintResult.subpoena_targets.length > 0 && (
+                    <div className="pt-2 border-t border-axon-border">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-axon-orange mb-2">Subpoena Off-Ramp Targets</div>
+                      <div className="grid md:grid-cols-2 gap-2">
+                        {taintResult.subpoena_targets.map((st, idx) => (
+                          <div key={idx} className="p-2.5 rounded border border-axon-orange/30 bg-axon-orange/5 text-xs font-mono">
+                            <div className="font-bold text-white">{st.entity_name} ({st.entity_type})</div>
+                            <div className="text-axon-cyan truncate">{st.address}</div>
+                            <div className="text-axon-text-muted">Hop {st.hop} · {st.tainted_amount} {st.asset} ({st.taint_pct}%)</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {taintResult.behavioral_alerts && taintResult.behavioral_alerts.length > 0 && (
+                    <div className="pt-2 border-t border-axon-border">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-axon-purple mb-2">Behavioral Detectors</div>
+                      <div className="flex flex-wrap gap-2">
+                        {taintResult.behavioral_alerts.map((al, i) => (
+                          <span key={i} className="px-2.5 py-1 rounded text-xs font-mono border border-axon-purple/40 bg-axon-purple/10 text-axon-purple" title={al.fp_note}>
+                            {al.title} ({Math.round((al.confidence || 0.5) * 100)}%)
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {approvalsData && (
+                <div className="bg-axon-bg border border-axon-border rounded-xl p-4 space-y-3">
+                  <div className="text-xs font-mono text-white">
+                    Active Approvals: <span className="text-axon-cyan font-bold">{approvalsData.active_approvals_count}</span> · High Risk: <span className="text-red-400 font-bold">{approvalsData.high_risk_count}</span>
+                  </div>
+                  {approvalsData.approvals?.length > 0 ? (
+                    <div className="space-y-2 max-h-60 overflow-y-auto">
+                      {approvalsData.approvals.map((ap, i) => (
+                        <div key={i} className="p-2.5 rounded border border-axon-border flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                          <div>
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] mr-2 ${ap.risk_level === 'CRITICAL' || ap.risk_level === 'HIGH' ? 'bg-red-500/20 text-red-400' : 'bg-axon-card text-axon-text-muted'}`}>{ap.risk_level}</span>
+                            <span className="text-white">{ap.spender_label}</span>
+                            <span className="text-axon-text-dim ml-2">({ap.standard}{ap.is_unlimited ? ' · UNLIMITED' : ''})</span>
+                          </div>
+                          <CopyButton text={JSON.stringify(ap.revoke_tx)} />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs font-mono text-axon-green">No active unlimited approvals detected in scanned logs.</div>
+                  )}
+                </div>
+              )}
             </div>
           </CollapsibleSection>
 

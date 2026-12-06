@@ -19,7 +19,7 @@ export default function Overview() {
       description: 'Core analytical engines, local APIs, and interactive investigation UI for contract scanning, wallet heuristics, and multi-hop graph visualization.',
       items: [
         'FastAPI backend service with modular architecture.',
-        'Smart Contract static analysis pipeline (Slither & Mythril integrations).',
+        'Smart Contract static pattern & EVM bytecode analysis pipeline (L0/L3/L5/L6).',
         'Wallet Heuristics & ML Anomaly Detection engine (Isolation Forest).',
         'D3-powered interactive multi-hop Transaction Graph.',
         'Investigation-workflow frontend — Wallet & Contract Investigation pages.'
@@ -215,7 +215,7 @@ export default function Overview() {
                   Static Analysis Engine
                 </h3>
                 <p className="text-sm text-axon-text-muted">
-                  Performs compiler-level parsing on contract code. It generates abstract syntax trees (ASTs) using Slither and runs symbolic execution checks using Mythril to find reentrancy, overflow, or logic flaws.
+                  Performs ABI extraction, EVM bytecode disassembly (PUSH4 selectors, dangerous opcodes), EIP-1967 proxy slot inspection, and source-code regex pattern checks to flag reentrancy, delegatecall, or privilege risks.
                 </p>
               </div>
               <div className="bg-axon-card/40 p-6 rounded-xl border border-axon-border/60 hover:border-axon-orange/30 transition-all duration-300">
@@ -258,8 +258,8 @@ export default function Overview() {
                 {
                   code: 'CS', color: 'axon-cyan', title: 'Smart Contract Scanner', file: 'contract_scanner.py',
                   status: '✅ Production', statusColor: 'bg-axon-green/10 text-axon-green border-axon-green/20',
-                  desc: 'Runs real-time static code scans against fetched smart contract source codes using compiled AST vulnerability parsers.',
-                  chips: [['Slither', 'AST Security Check'], ['Mythril', 'Symbolic Execution'], ['GoPlus', 'Token Security API'], ['ABI Parser', 'Function Extraction']]
+                  desc: 'Runs real-time bytecode disassembly, EIP-1967 proxy inspection, Sourcify lookup, and source pattern rules.',
+                  chips: [['L0 Sourcify', 'Verification Lookup'], ['L3 Bytecode', 'Opcode Disassembler'], ['L5 GoPlus', 'Token Security API'], ['L6 Proxy', 'EIP-1967 Storage']]
                 },
                 {
                   code: 'WI', color: 'axon-purple', title: 'Wallet Intelligence', file: 'wallet_scorer.py',

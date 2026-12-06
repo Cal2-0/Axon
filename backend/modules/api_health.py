@@ -1,96 +1,139 @@
-import os
+"""
+Axon Backend — Upstream API Health Monitor
+"""
 import asyncio
-import httpx
+import logging
+import os
+
+from core.config import get_alchemy_key, get_bitquery_key, get_etherscan_keys, get_groq_keys, get_xai_key
+from core.http_client import http_manager
+
+logger = logging.getLogger("axon.health")
 
 
-def _get_etherscan_key():
-    return os.environ.get("ETHERSCAN_API_KEY", "")
-
-def _get_alchemy_key():
-    return os.environ.get("ALCHEMY_API_KEY", "")
-
-def _get_groq_key():
-    return os.environ.get("GROQ_API_KEY", "")
-
-
-async def check_etherscan(client: httpx.AsyncClient) -> bool:
-    key = _get_etherscan_key()
-    if not key:
-        return True # For demo/local environments without a key, show as online to avoid red flags in UI
-    url = f"https://api.etherscan.io/v2/api?chainid=1&module=account&action=balance&address=0x0000000000000000000000000000000000000000&tag=latest&apikey={key}"
+async def check_etherscan() -> bool:
+    keys = get_etherscan_keys()
+    if not keys:
+        return False
+    url = (
+        "https://api.etherscan.io/v2/api?chainid=1&module=account&action=balance"
+        f"&address=0x0000000000000000000000000000000000000000&tag=latest&apikey={keys[0]}"
+    )
     try:
-        res = await client.get(url)
-        data = res.json()
-        return data.get("status") == "1" or data.get("message") == "NOTOK"
-    except:
+        data = await http_manager.get_json(url, provider="etherscan", timeout=8.0, retries=0)
+        return isinstance(data, dict) and (data.get("status") == "1" or data.get("message") == "NOTOK")
+    except Exception as exc:
+        logger.debug("Etherscan health check failed: %s", exc)
         return False
 
-async def check_alchemy(client: httpx.AsyncClient) -> bool:
-    key = _get_alchemy_key()
+
+async def check_alchemy() -> bool:
+    key = get_alchemy_key()
     if not key:
-        return True # For demo/local environments without a key, show as online to avoid red flags in UI
+        return False
     url = f"https://eth-mainnet.g.alchemy.com/v2/{key}"
-    payload = {"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}
+    payload = {"jsonrpc": "2.0", "method": "eth_blockNumber", "params": [], "id": 1}
     try:
-        res = await client.post(url, json=payload)
-        data = res.json()
+        resp = await http_manager.post_json(url, provider="default", json_body=payload, timeout=8.0, retries=0)
+        if resp is None or resp.status_code != 200:
+            return False
+        data = resp.json()
         return "result" in data
-    except:
+    except Exception as exc:
+        logger.debug("Alchemy health check failed: %s", exc)
         return False
 
-async def check_goplus(client: httpx.AsyncClient) -> bool:
+
+async def check_goplus() -> bool:
     url = "https://api.gopluslabs.io/api/v1/token_security/1?contract_addresses=0xdAC17F958D2ee523a2206206994597C13D831ec7"
     try:
-        res = await client.get(url)
-        data = res.json()
-        return data.get("code") == 1
-    except:
+        data = await http_manager.get_json(url, provider="goplus", timeout=8.0, retries=0)
+        return isinstance(data, dict) and data.get("code") == 1
+    except Exception as exc:
+        logger.debug("GoPlus health check failed: %s", exc)
         return False
 
-async def check_defillama(client: httpx.AsyncClient) -> bool:
+
+async def check_defillama() -> bool:
     url = "https://coins.llama.fi/prices/current/ethereum:0xdAC17F958D2ee523a2206206994597C13D831ec7"
     try:
-        res = await client.get(url)
-        data = res.json()
-        return "coins" in data
-    except:
+        data = await http_manager.get_json(url, provider="defillama", timeout=8.0, retries=0)
+        return isinstance(data, dict) and "coins" in data
+    except Exception as exc:
+        logger.debug("DefiLlama health check failed: %s", exc)
         return False
 
-async def check_groq(client: httpx.AsyncClient) -> bool:
-    key = _get_groq_key()
-    if not key:
-        return True # For demo/local environments without a key, show as online to avoid red flags in UI
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "model": "llama-3.1-8b-instant",
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1
-    }
-    try:
-        res = await client.post(url, headers=headers, json=payload)
-        return res.status_code == 200
-    except:
+
+async def check_groq() -> bool:
+    keys = get_groq_keys()
+    if not keys:
         return False
+    url = "https://api.groq.com/openai/v1/models"
+    for key in keys:
+        headers = {"Authorization": f"Bearer {key}"}
+        try:
+            data = await http_manager.get_json(url, provider="groq", headers=headers, timeout=8.0, retries=0)
+            if isinstance(data, dict) and data.get("data"):
+                return True
+        except Exception as exc:
+            logger.debug("Groq health check failed for key: %s", exc)
+    return False
+
+
+async def check_xai() -> bool:
+    key = get_xai_key()
+    if not key:
+        return False
+    try:
+        data = await http_manager.get_json(
+            "https://api.x.ai/v1/models",
+            provider="default",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=8.0,
+            retries=0,
+        )
+        return isinstance(data, dict) and bool(data.get("data"))
+    except Exception as exc:
+        logger.debug("xAI health check failed: %s", exc)
+        return False
+
+
+async def check_bitquery() -> bool:
+    from providers.bitquery_provider import BitqueryProvider
+    provider = BitqueryProvider()
+    key = await provider.get_access_token()
+    if not key:
+        return False
+    endpoint = "https://streaming.bitquery.io/graphql" if (key.startswith("ory_") or key.count(".") == 2) else "https://graphql.bitquery.io"
+    try:
+        resp = await http_manager.post_json(
+            endpoint,
+            provider="default",
+            headers=provider._headers(key),
+            json_body={"query": "{ __typename }"},
+            timeout=8.0,
+            retries=0,
+        )
+        return resp is not None and resp.status_code == 200
+    except Exception as exc:
+        logger.debug("Bitquery health check failed: %s", exc)
+        return False
+
 
 async def get_all_health() -> dict:
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        results = await asyncio.gather(
-            check_etherscan(client),
-            check_alchemy(client),
-            check_goplus(client),
-            check_defillama(client),
-            check_groq(client),
-            return_exceptions=True
-        )
-        
-        return {
-            "Etherscan": results[0] if isinstance(results[0], bool) else False,
-            "Alchemy": results[1] if isinstance(results[1], bool) else False,
-            "GoPlus": results[2] if isinstance(results[2], bool) else False,
-            "DefiLlama": results[3] if isinstance(results[3], bool) else False,
-            "Groq": results[4] if isinstance(results[4], bool) else False
-        }
+    checks = [
+        ("Etherscan", check_etherscan()),
+        ("Alchemy", check_alchemy()),
+        ("GoPlus", check_goplus()),
+        ("DefiLlama", check_defillama()),
+        ("Groq", check_groq()),
+        ("Bitquery", check_bitquery()),
+    ]
+    if os.getenv("AXON_ENABLE_XAI", "false").lower() == "true" and get_xai_key():
+        checks.append(("xAI", check_xai()))
+
+    results = await asyncio.gather(*(coro for _, coro in checks), return_exceptions=True)
+    return {
+        name: (res if isinstance(res, bool) else False)
+        for (name, _), res in zip(checks, results)
+    }

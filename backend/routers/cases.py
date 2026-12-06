@@ -16,13 +16,15 @@ import json
 from typing import List, Optional
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from pydantic import BaseModel
 from database.db import get_db
-from database.models import Case, CaseEntity, CaseNote, InvestigationLog
+from database.models import Case, CaseEntity, CaseGraph, CaseNote, InvestigationLog
 from schemas.models import CaseModel, UpdateCaseRequest
-from modules.ai_analyst import generate_summary
+from modules.ai_analyst import _call_api
+from core.scoring import risk_label
 
 router = APIRouter()
 
@@ -126,18 +128,26 @@ def list_cases(status: Optional[str] = None, db: Session = Depends(get_db)):
         query = query.filter(Case.status == status)
     cases = query.order_by(Case.created_at.desc()).all()
 
-    # Refresh stats for each case
-    for case in cases:
-        log_count = db.query(func.count(InvestigationLog.id)).filter(
-            InvestigationLog.case_id == case.id
-        ).scalar()
-        max_risk = db.query(func.max(InvestigationLog.risk_score)).filter(
-            InvestigationLog.case_id == case.id
-        ).scalar()
-        case.total_entities = log_count or 0
-        case.highest_risk = max_risk or 0
+    if not cases:
+        return cases
 
-    db.commit()
+    case_ids = [c.id for c in cases]
+    agg_rows = (
+        db.query(
+            InvestigationLog.case_id,
+            func.count(InvestigationLog.id),
+            func.max(InvestigationLog.risk_score),
+        )
+        .filter(InvestigationLog.case_id.in_(case_ids))
+        .group_by(InvestigationLog.case_id)
+        .all()
+    )
+    stats_map = {cid: (cnt or 0, mx or 0) for cid, cnt, mx in agg_rows}
+    for case in cases:
+        cnt, mx = stats_map.get(case.id, (0, 0))
+        case.total_entities = cnt
+        case.highest_risk = mx
+
     return cases
 
 
@@ -386,7 +396,34 @@ Generate a structured court-ready forensic report. Respond ONLY in valid JSON wi
   "report_classification": "CONFIDENTIAL"
 }}"""
 
-    ai_result = await generate_summary(prompt)
+    case_system = (
+        "You are Axon AI, an elite blockchain forensic system generating a structured court-ready "
+        "case intelligence report. Respond ONLY with valid JSON matching the requested schema."
+    )
+    ai_result = await _call_api("smart", case_system, prompt, temperature=0.2, max_tokens=900)
+    if not isinstance(ai_result, dict) or ai_result.get("ai_unavailable") or "executive_summary" not in ai_result:
+        max_r = max((l.risk_score for l in logs), default=0)
+        ai_result = {
+            "case_classification": risk_label(max_r),
+            "executive_summary": (
+                f"Case {case.case_number or case.id} aggregates {total} investigated entities "
+                f"({critical} CRITICAL, {high} HIGH, avg risk {avg_risk}/100)."
+            ),
+            "key_findings": [
+                f"{critical} CRITICAL and {high} HIGH risk subjects identified across {total} scanned entities.",
+                f"Peak entity risk score observed: {max_r}/100.",
+            ],
+            "threat_assessment": "Automated deterministic case aggregation completed; AI narrative service was unavailable.",
+            "entity_breakdown": f"{wallets} wallets and {contracts} smart contracts analyzed.",
+            "money_flow_analysis": "Review individual entity timelines and counterparty graphs for multi-hop tracing.",
+            "legal_implications": "Preserve SHA-256 report hashes and prepare exchange compliance requests where applicable.",
+            "recommended_actions": [
+                "Prioritize entities scoring >= 60 for deep scan and fund-flow tracing.",
+                "Verify individual PDF report SHA-256 hashes before evidentiary submission.",
+            ],
+            "analytical_confidence": 75,
+            "report_classification": "CONFIDENTIAL",
+        }
 
     # Build the full report response
     return {
@@ -459,11 +496,28 @@ def add_case_note(case_id: int, req: CreateNoteRequest, db: Session = Depends(ge
 
 @router.post("/{case_id}/entities")
 def link_case_entity(case_id: int, req: LinkEntityRequest, db: Session = Depends(get_db)):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
     log = db.query(InvestigationLog).filter(InvestigationLog.id == req.investigation_log_id).first()
     if not log:
         raise HTTPException(status_code=404, detail="Investigation log not found")
 
     log.case_id = case_id
+
+    existing = (
+        db.query(CaseEntity)
+        .filter(CaseEntity.case_id == case_id, CaseEntity.investigation_log_id == req.investigation_log_id)
+        .first()
+    )
+    if existing:
+        if req.notes:
+            existing.notes = req.notes
+        db.commit()
+        db.refresh(existing)
+        _refresh_case_stats(db, case_id)
+        return existing
 
     entity = CaseEntity(
         case_id=case_id,
@@ -529,3 +583,75 @@ def get_case_timeline(case_id: int, db: Session = Depends(get_db)):
     events.sort(key=lambda e: e["timestamp"], reverse=True)
 
     return events
+
+
+class SaveCaseGraphRequest(BaseModel):
+    name: str
+    state_json: dict
+
+
+@router.get("/{case_id}/graphs")
+def list_case_graphs(case_id: int, db: Session = Depends(get_db)):
+    rows = db.query(CaseGraph).filter(CaseGraph.case_id == case_id).order_by(CaseGraph.version.desc()).all()
+    return [
+        {
+            "id": g.id,
+            "case_id": g.case_id,
+            "name": g.name,
+            "version": g.version,
+            "state_json": g.state_json,
+            "created_by": g.created_by,
+            "created_at": g.created_at,
+        }
+        for g in rows
+    ]
+
+
+@router.post("/{case_id}/graphs")
+def save_case_graph(case_id: int, req: SaveCaseGraphRequest, db: Session = Depends(get_db)):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    latest = db.query(CaseGraph).filter(CaseGraph.case_id == case_id).order_by(CaseGraph.version.desc()).first()
+    next_ver = (latest.version + 1) if latest else 1
+    cg = CaseGraph(
+        org_id=getattr(case, "org_id", "org_default") or "org_default",
+        case_id=case_id,
+        name=req.name,
+        state_json=req.state_json,
+        created_by="analyst",
+        version=next_ver,
+        created_at=time.time(),
+    )
+    db.add(cg)
+    db.commit()
+    return {"id": cg.id, "case_id": case_id, "name": cg.name, "version": cg.version}
+
+
+@router.get("/{case_id}/export/stix")
+def export_case_stix_bundle(case_id: int, db: Session = Depends(get_db)):
+    """Export case intelligence indicators as a STIX 2.1 JSON bundle."""
+    from modules.export_stix import build_stix_bundle
+
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    logs = db.query(InvestigationLog).filter(InvestigationLog.case_id == case_id).all()
+    return build_stix_bundle(case, logs)
+
+
+@router.get("/{case_id}/export/bundle")
+def export_case_evidence_bundle(case_id: int, db: Session = Depends(get_db)):
+    """Download case evidence bundle ZIP containing summary, STIX 2.1, graphs, evidence manifest, and audit chain."""
+    from modules.export_stix import build_case_evidence_zip
+
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    zip_buf = build_case_evidence_zip(case, db)
+    filename = f"{case.case_number or f'CASE-{case.id}'}_evidence_bundle.zip"
+    return StreamingResponse(
+        zip_buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

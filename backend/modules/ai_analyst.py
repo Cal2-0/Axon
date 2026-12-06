@@ -1,172 +1,194 @@
 """
-Axon Backend — Analytical Engine Analyst Module (v2.0 — Dual-Model + Judge Architecture)
+Axon Backend — Analytical Engine Analyst Module (v2.1 — Pooled Multi-Key + Adversarial Debate)
 
 ARCHITECTURE:
   QUICK SCAN (bulk / quick depth):
-    → Single fast model (llama-3.1-8b-instant) → JSON verdict
-    → 1 API call
+    -> Single fast model (llama-3.1-8b-instant) -> JSON verdict (1 API call)
 
   DEEP SCAN (deep depth):
-    → Phase 1: Two independent Analytical Engine models analyze the SAME L1-L5 data
-        Model A (llama-3.3-70b-versatile): Prosecution — find every red flag
-        Model B (gemma2-9b-it): Defense — find every legitimate explanation
-    → Phase 2: Judge model synthesizes both perspectives
-        Model C (mixtral-8x7b-32768): Final consensus verdict
-    → 3 API calls total
-
-  The mathematical scoring engine (L1-L5 / A1-A5) is UNCHANGED.
-  Analytical Engine does NOT modify the score — it only generates the narrative.
-
-All models are FREE via Groq API.
+    -> Phase 1: Prosecution + Defense analyze the same L1-L5 evidence in parallel
+    -> Phase 2: Chief Judge synthesizes both perspectives into final consensus verdict
+    -> 3 API calls total
 """
-import os
-import httpx
-import json
 import asyncio
+import json
+import logging
 import random
-from typing import Optional
+from typing import Any, Dict, Optional
 
-# ─── MODEL REGISTRY ────────────────────────────────────────────────────────────
-MODELS = {
-    "fast":        {"groq": "llama-3.1-8b-instant", "openrouter": "meta-llama/llama-3.1-8b-instruct"},
-    "smart":       {"groq": "llama-3.3-70b-versatile", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
-    "prosecution": {"groq": "llama-3.3-70b-versatile", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
-    "defense":     {"groq": "llama-3.1-8b-instant", "openrouter": "meta-llama/llama-3.1-8b-instruct"},
-    "judge":       {"groq": "llama-3.3-70b-versatile", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
+from core.config import get_groq_keys, get_openrouter_key, get_xai_key
+from core.http_client import http_manager
+
+logger = logging.getLogger("axon.ai_analyst")
+
+MODELS: Dict[str, Dict[str, str]] = {
+    "fast":        {"groq": "qwen/qwen3.8-27b",    "xai": "grok-3-mini", "openrouter": "meta-llama/llama-3.1-8b-instruct"},
+    "smart":       {"groq": "openai/gpt-oss-120b", "xai": "grok-3-mini", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
+    "prosecution": {"groq": "openai/gpt-oss-120b", "xai": "grok-3-mini", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
+    "defense":     {"groq": "qwen/qwen3.8-27b",    "xai": "grok-3-mini", "openrouter": "meta-llama/llama-3.1-8b-instruct"},
+    "judge":       {"groq": "openai/gpt-oss-120b", "xai": "grok-3-mini", "openrouter": "meta-llama/llama-3.3-70b-instruct"},
 }
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+XAI_API_URL = "https://api.x.ai/v1/chat/completions"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
-def _get_groq_key():
-    """Read all available Groq keys and return one randomly."""
-    keys = []
-    
-    # Check comma-separated list if provided
-    keys_str = os.environ.get("GROQ_API_KEYS", "")
-    if keys_str:
-        keys.extend([k.strip() for k in keys_str.split(",") if k.strip()])
-        
-    # Check individual keys explicitly
-    for key_name in ["GROQ_API_KEY", "GROQ_API_KEY1", "GROQ_API_KEY2"]:
-        val = os.environ.get(key_name, "").strip()
-        if val and val not in keys:
-            keys.append(val)
-            
-    if not keys:
-        return ""
-    return random.choice(keys)
+def _parse_json_content(raw_content: str) -> Dict[str, Any]:
+    content = (raw_content or "").strip()
+    if content.startswith("```json"):
+        content = content[7:]
+    elif content.startswith("```"):
+        content = content[3:]
+    if content.endswith("```"):
+        content = content[:-3]
+    content = content.strip()
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        start = content.find("{")
+        end = content.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(content[start : end + 1])
+        raise
 
 
-def _get_openrouter_key():
-    """Read OpenRouter API key."""
-    return os.environ.get("OPENROUTER_API_KEY", "")
-
-
-async def _call_api(role: str, system_prompt: str, user_prompt: str,
-                     temperature: float = 0.2, max_tokens: int = 600) -> dict:
+async def _call_api(
+    role: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.2,
+    max_tokens: int = 600,
+) -> Dict[str, Any]:
     """
-    Highly resilient API call wrapper.
-    First tries Groq (multi-key pool).
-    If Groq fails (429, 401, timeout, etc.), falls back to OpenRouter.
+    Resilient LLM wrapper: rotates across all available Groq keys on 401/429/5xx,
+    then falls back to OpenRouter. Never raises; returns structured unavailable payload.
     """
     fallback = {
         "hypothesis": "AI analysis unavailable.",
         "mitre_tag": "N/A",
-        "verdict": "Manual verification required."
+        "verdict": "Manual verification required.",
+        "ai_unavailable": True,
     }
 
-    # Retrieve models mapping
     model_config = MODELS.get(role, MODELS["fast"])
     groq_model = model_config["groq"]
     or_model = model_config["openrouter"]
 
-    # 1. TRY GROQ FIRST
-    groq_key = _get_groq_key()
-    if groq_key:
-        try:
-            print(f"[AI_ANALYST] Attempting Groq scan ({role}: {groq_model})...")
+    groq_keys = list(get_groq_keys())
+    if groq_keys:
+        random.shuffle(groq_keys)
+        for idx, groq_key in enumerate(groq_keys):
             headers = {
                 "Authorization": f"Bearer {groq_key}",
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             }
+            effective_max_tokens = max(max_tokens, 1600) if groq_model.startswith("openai/gpt-oss") else max_tokens
             payload = {
                 "model": groq_model,
-                "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
+                    {"role": "user", "content": user_prompt},
                 ],
                 "temperature": temperature,
-                "max_tokens": max_tokens
+                "max_tokens": effective_max_tokens,
             }
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.post(GROQ_API_URL, headers=headers, json=payload)
-                if response.status_code == 200:
-                    data = response.json()
-                    content = data["choices"][0]["message"]["content"].strip()
-                    if content.startswith("```json"):
-                        content = content[7:]
-                    if content.startswith("```"):
-                        content = content[3:]
-                    if content.endswith("```"):
-                        content = content[:-3]
-                    content = content.strip()
-                    return json.loads(content)
-                else:
-                    print(f"[AI_ANALYST] Groq returned code {response.status_code}: {response.text[:200]}")
-        except Exception as e:
-            print(f"[AI_ANALYST] Groq failed for role '{role}': {e}")
+            if not groq_model.startswith("openai/gpt-oss"):
+                payload["response_format"] = {"type": "json_object"}
+            try:
+                resp = await http_manager.post_json(
+                    GROQ_API_URL,
+                    provider="groq",
+                    headers=headers,
+                    json_body=payload,
+                    timeout=20.0,
+                    retries=1,
+                )
+                if resp is not None and resp.status_code == 200:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    return _parse_json_content(content)
+                status = resp.status_code if resp is not None else "no-response"
+                logger.warning("Groq key #%d returned %s for role=%s", idx + 1, status, role)
+            except Exception as exc:
+                logger.warning("Groq key #%d failed for role=%s: %s", idx + 1, role, exc)
 
-    # 2. FALLBACK TO OPENROUTER
-    or_key = _get_openrouter_key()
-    if or_key:
+    xai_key = get_xai_key()
+    if xai_key:
+        xai_model = model_config.get("xai", "grok-3-mini")
+        headers = {
+            "Authorization": f"Bearer {xai_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": xai_model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
         try:
-            print(f"[AI_ANALYST] Falling back to OpenRouter ({role}: {or_model})...")
-            headers = {
-                "Authorization": f"Bearer {or_key}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/axon-forensics",
-                "X-Title": "Axon Forensic Engine"
-            }
-            payload = {
-                "model": or_model,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                "temperature": temperature,
-                "max_tokens": max_tokens
-            }
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                response = await client.post(OPENROUTER_API_URL, headers=headers, json=payload)
-                if response.status_code == 200:
-                    data = response.json()
-                    content = data["choices"][0]["message"]["content"].strip()
-                    if content.startswith("```json"):
-                        content = content[7:]
-                    if content.startswith("```"):
-                        content = content[3:]
-                    if content.endswith("```"):
-                        content = content[:-3]
-                    content = content.strip()
-                    return json.loads(content)
-                else:
-                    print(f"[AI_ANALYST] OpenRouter returned code {response.status_code}: {response.text[:200]}")
-        except Exception as e:
-            print(f"[AI_ANALYST] OpenRouter fallback failed: {e}")
+            resp = await http_manager.post_json(
+                XAI_API_URL,
+                provider="default",
+                headers=headers,
+                json_body=payload,
+                timeout=22.0,
+                retries=1,
+            )
+            if resp is not None and resp.status_code == 200:
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+                return _parse_json_content(content)
+            status = resp.status_code if resp is not None else "no-response"
+            logger.warning("xAI returned %s for role=%s", status, role)
+        except Exception as exc:
+            logger.warning("xAI fallback failed for role=%s: %s", role, exc)
+
+    or_key = get_openrouter_key()
+    if or_key:
+        headers = {
+            "Authorization": f"Bearer {or_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/axon-forensics",
+            "X-Title": "Axon Forensic Engine",
+        }
+        payload = {
+            "model": or_model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        try:
+            resp = await http_manager.post_json(
+                OPENROUTER_API_URL,
+                provider="openrouter",
+                headers=headers,
+                json_body=payload,
+                timeout=25.0,
+                retries=1,
+            )
+            if resp is not None and resp.status_code == 200:
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+                return _parse_json_content(content)
+            status = resp.status_code if resp is not None else "no-response"
+            logger.warning("OpenRouter returned %s for role=%s", status, role)
+        except Exception as exc:
+            logger.warning("OpenRouter fallback failed for role=%s: %s", role, exc)
 
     return fallback
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# QUICK SCAN — Single model, fast response (for bulk scans + quick depth)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-async def generate_summary(prompt: str) -> dict:
-    """Original interface — single fast model. Used by quick scans and bulk."""
+async def generate_summary(prompt: str) -> Dict[str, Any]:
+    """Single fast model verdict for quick scans, bulk triage, and case synthesis."""
     return await _call_api(
         role="fast",
         system_prompt=(
@@ -176,22 +198,12 @@ async def generate_summary(prompt: str) -> dict:
             "Do NOT wrap your response in markdown code blocks."
         ),
         user_prompt=prompt,
-        temperature=0.2
+        temperature=0.2,
     )
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# DUAL QUICK RATINGS — Two Analytical Engine agents give independent ratings on every scan
-# ═══════════════════════════════════════════════════════════════════════════════
-
-async def generate_dual_quick_ratings(evidence_context: str, entity_type: str = "wallet") -> dict:
-    """
-    Run Agent Alpha and Agent Beta in parallel for independent risk ratings.
-    Returns {agentA: {rating, confidence, one_liner, model}, agentB: {...}}.
-    Both run on every scan (quick + deep).
-    """
-    print(f"[AI_ANALYST] Starting dual quick ratings for {entity_type}...")
-
+async def generate_dual_quick_ratings(evidence_context: str, entity_type: str = "wallet") -> Dict[str, Any]:
+    """Run Agent Alpha and Agent Beta in parallel for independent risk ratings."""
     agent_system = (
         "You are a blockchain forensic analyst. Given evidence from an on-chain investigation, "
         "provide your independent risk assessment. "
@@ -200,22 +212,19 @@ async def generate_dual_quick_ratings(evidence_context: str, entity_type: str = 
         '"confidence": 0-100, '
         '"one_liner": "One sentence summary of your assessment"}'
     )
-
-    agent_prompt = f"""Analyze this {entity_type} evidence and provide your independent risk rating.
-
-{evidence_context[:3000]}
-
-Respond with ONLY valid JSON."""
+    agent_prompt = (
+        f"Analyze this {entity_type} evidence and provide your independent risk rating.\n\n"
+        f"{evidence_context[:3000]}\n\nRespond with ONLY valid JSON."
+    )
 
     alpha_result, beta_result = await asyncio.gather(
         _call_api("fast", agent_system, agent_prompt, temperature=0.2, max_tokens=200),
         _call_api("defense", agent_system, agent_prompt, temperature=0.3, max_tokens=200),
-        return_exceptions=True
+        return_exceptions=True,
     )
 
-    def safe_agent(result, model_name, label):
-        if isinstance(result, Exception):
-            print(f"[AI_ANALYST] {label} failed: {result}")
+    def safe_agent(result: Any, model_name: str) -> Dict[str, Any]:
+        if isinstance(result, Exception) or not isinstance(result, dict) or result.get("ai_unavailable"):
             return {"rating": "UNKNOWN", "confidence": 0, "one_liner": "Agent unavailable.", "model": model_name}
         return {
             "rating": result.get("rating", "UNKNOWN"),
@@ -224,270 +233,161 @@ Respond with ONLY valid JSON."""
             "model": model_name,
         }
 
-    agentA = safe_agent(alpha_result, MODELS["fast"]["groq"], "Agent Alpha")
-    agentB = safe_agent(beta_result, MODELS["defense"]["groq"], "Agent Beta")
-
-    print(f"[AI_ANALYST] Quick Ratings — Alpha: {agentA['rating']} ({agentA['confidence']}%) | Beta: {agentB['rating']} ({agentB['confidence']}%)")
-
-    return {"agentA": agentA, "agentB": agentB}
+    return {
+        "agentA": safe_agent(alpha_result, MODELS["fast"]["groq"]),
+        "agentB": safe_agent(beta_result, MODELS["defense"]["groq"]),
+    }
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# DEEP SCAN — Dual-Model Analysis + Judge (2+1 Architecture)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-async def generate_dual_analysis(evidence_context: str, entity_type: str = "wallet") -> dict:
-    """
-    Run the 2+1 dual-model pipeline for deep scans.
-
-    Phase 1: Model A (prosecution) + Model B (defense) run in PARALLEL
-    Phase 2: Model C (judge) synthesizes both perspectives
-
-    Returns dict with standard keys (hypothesis, mitre_tag, verdict) plus
-    additional adversarial context (prosecution_summary, defense_summary,
-    consensus_level, confidence, judge_reasoning).
-    """
-    print(f"[AI_ANALYST] Starting dual-model analysis for {entity_type}...")
-
-    # ── Phase 1: Prosecution + Defense (Parallel) ────────────────────────────
+async def generate_dual_analysis(evidence_context: str, entity_type: str = "wallet") -> Dict[str, Any]:
+    """Run the 2+1 adversarial dual-model pipeline (Prosecution + Defense -> Judge)."""
     prosecution_system = (
         "You are a PROSECUTION forensic blockchain analyst. "
-        "Your job is to identify EVERY red flag, suspicious pattern, and potential "
-        "evidence of illicit activity. Be thorough and aggressive in your analysis. "
-        "Assume the worst-case interpretation of ambiguous evidence. "
+        "Identify EVERY red flag, suspicious pattern, and potential evidence of illicit activity. "
         "Respond ONLY in valid JSON."
     )
-
-    prosecution_prompt = f"""Analyze this {entity_type} from a PROSECUTION perspective.
-Find every reason this could be malicious, suspicious, or involved in illicit activity.
-
-{evidence_context}
-
-Respond with ONLY valid JSON with exactly these keys:
-{{"findings": "3-4 key prosecution findings as a single paragraph",
-  "risk_assessment": "CRITICAL or HIGH or MEDIUM or LOW",
-  "confidence": 0-100,
-  "key_evidence": "The single most damning piece of evidence",
-  "mitre_tag": "Most relevant MITRE ATT&CK technique tag"}}"""
+    prosecution_prompt = (
+        f"Analyze this {entity_type} from a PROSECUTION perspective.\n\n"
+        f"{evidence_context[:3500]}\n\n"
+        'Respond with ONLY valid JSON with exactly these keys:\n'
+        '{"findings": "3-4 key prosecution findings as a single paragraph", '
+        '"risk_assessment": "CRITICAL or HIGH or MEDIUM or LOW", '
+        '"confidence": 0-100, '
+        '"key_evidence": "The single most damning piece of evidence", '
+        '"mitre_tag": "Most relevant MITRE ATT&CK technique tag"}'
+    )
 
     defense_system = (
         "You are a DEFENSE forensic blockchain analyst. "
-        "Your job is to identify EVERY legitimate explanation, mitigating factor, "
-        "and evidence of benign activity. Be thorough in finding reasons this entity "
-        "could be operating normally. Challenge prosecution assumptions. "
+        "Identify EVERY legitimate explanation, mitigating factor, and evidence of benign activity. "
         "Respond ONLY in valid JSON."
     )
+    defense_prompt = (
+        f"Analyze this {entity_type} from a DEFENSE perspective.\n\n"
+        f"{evidence_context[:3500]}\n\n"
+        'Respond with ONLY valid JSON with exactly these keys:\n'
+        '{"findings": "3-4 key defense findings as a single paragraph", '
+        '"risk_assessment": "CRITICAL or HIGH or MEDIUM or LOW", '
+        '"confidence": 0-100, '
+        '"key_defense": "The single strongest argument for legitimacy", '
+        '"mitre_tag": "Most relevant MITRE ATT&CK tag, or N/A if benign"}'
+    )
 
-    defense_prompt = f"""Analyze this {entity_type} from a DEFENSE perspective.
-Find every reason this could be legitimate, benign, or operating normally.
-
-{evidence_context}
-
-Respond with ONLY valid JSON with exactly these keys:
-{{"findings": "3-4 key defense findings as a single paragraph",
-  "risk_assessment": "CRITICAL or HIGH or MEDIUM or LOW",
-  "confidence": 0-100,
-  "key_defense": "The single strongest argument for legitimacy",
-  "mitre_tag": "Most relevant MITRE ATT&CK tag, or N/A if benign"}}"""
-
-    # Run both in parallel
     prosecution_result, defense_result = await asyncio.gather(
         _call_api("prosecution", prosecution_system, prosecution_prompt, temperature=0.3, max_tokens=500),
         _call_api("defense", defense_system, defense_prompt, temperature=0.3, max_tokens=500),
-        return_exceptions=True
+        return_exceptions=True,
     )
 
-    # Handle failures gracefully
-    if isinstance(prosecution_result, Exception) or not isinstance(prosecution_result, dict):
-        print(f"[AI_ANALYST] Prosecution model failed or returned non-dict: {prosecution_result}")
-        prosecution_result = {"findings": "Prosecution analysis unavailable.", "risk_assessment": "MEDIUM", "confidence": 30, "key_evidence": "N/A", "mitre_tag": "N/A"}
-    if isinstance(defense_result, Exception) or not isinstance(defense_result, dict):
-        print(f"[AI_ANALYST] Defense model failed or returned non-dict: {defense_result}")
-        defense_result = {"findings": "Defense analysis unavailable.", "risk_assessment": "MEDIUM", "confidence": 30, "key_defense": "N/A", "mitre_tag": "N/A"}
+    if isinstance(prosecution_result, Exception) or not isinstance(prosecution_result, dict) or prosecution_result.get("ai_unavailable"):
+        prosecution_result = {
+            "findings": "Prosecution analysis unavailable.",
+            "risk_assessment": "MEDIUM",
+            "confidence": 30,
+            "key_evidence": "N/A",
+            "mitre_tag": "N/A",
+        }
+    if isinstance(defense_result, Exception) or not isinstance(defense_result, dict) or defense_result.get("ai_unavailable"):
+        defense_result = {
+            "findings": "Defense analysis unavailable.",
+            "risk_assessment": "MEDIUM",
+            "confidence": 30,
+            "key_defense": "N/A",
+            "mitre_tag": "N/A",
+        }
 
-    print(f"[AI_ANALYST] Phase 1 done — Prosecution: {prosecution_result.get('risk_assessment', '?')} | Defense: {defense_result.get('risk_assessment', '?')}")
-
-    # Small delay to respect Groq rate limits
-    await asyncio.sleep(0.5)
-
-    # ── Phase 2: Judge Synthesizes Both Perspectives ─────────────────────────
     judge_system = (
         "You are the CHIEF FORENSIC JUDGE reviewing two independent analyst reports — "
         "one from a prosecution analyst and one from a defense analyst. "
-        "Your job is to weigh both perspectives fairly and deliver a definitive verdict. "
-        "If the prosecution has stronger evidence, side with them. "
-        "If the defense has legitimate explanations, acknowledge them. "
-        "Be definitive — do not be wishy-washy. "
-        "Respond ONLY in valid JSON."
+        "Weigh both perspectives fairly and deliver a definitive verdict. Respond ONLY in valid JSON."
+    )
+    judge_prompt = (
+        f"You are reviewing two independent forensic analyses of a blockchain {entity_type}.\n\n"
+        f"PROSECUTION REPORT:\n{json.dumps(prosecution_result, indent=2)}\n\n"
+        f"DEFENSE REPORT:\n{json.dumps(defense_result, indent=2)}\n\n"
+        f"ORIGINAL ALGORITHMIC EVIDENCE:\n{evidence_context[:2500]}\n\n"
+        'Respond with ONLY valid JSON with exactly these keys:\n'
+        '{"hypothesis": "2-3 sentence forensic hypothesis incorporating both prosecution and defense perspectives.", '
+        '"mitre_tag": "Most relevant MITRE ATT&CK technique tag based on the stronger case", '
+        '"verdict": "One sentence definitive executive verdict.", '
+        '"confidence": 0-100, '
+        '"consensus_level": "UNANIMOUS if both agree, MAJORITY if judge sides with one, SPLIT if genuinely unclear", '
+        '"judge_reasoning": "1-2 sentences explaining why you sided with prosecution or defense"}'
     )
 
-    judge_prompt = f"""You are reviewing two independent forensic analyses of a blockchain {entity_type}.
+    judge_result = await _call_api("judge", judge_system, judge_prompt, temperature=0.15, max_tokens=600)
 
-PROSECUTION REPORT:
-{json.dumps(prosecution_result, indent=2)}
-
-DEFENSE REPORT:
-{json.dumps(defense_result, indent=2)}
-
-ORIGINAL ALGORITHMIC EVIDENCE (L1-L5 layer scores + signals):
-{evidence_context[:2500]}
-
-Weigh both perspectives. Deliver the final verdict.
-
-Respond with ONLY valid JSON with exactly these keys:
-{{"hypothesis": "2-3 sentence forensic hypothesis incorporating both prosecution and defense perspectives. Reference specific evidence.",
-  "mitre_tag": "Most relevant MITRE ATT&CK technique tag based on the stronger case",
-  "verdict": "One sentence definitive executive verdict. Be clear and decisive.",
-  "confidence": 0-100,
-  "consensus_level": "UNANIMOUS if both agree, MAJORITY if judge sides with one, SPLIT if genuinely unclear",
-  "judge_reasoning": "1-2 sentences explaining why you sided with prosecution or defense"}}"""
-
-    judge_result = await _call_api(
-        "judge", judge_system, judge_prompt,
-        temperature=0.15, max_tokens=600
-    )
-
-    # If judge fails, fall back to prosecution result (conservative)
-    if judge_result.get("hypothesis", "").startswith("AI analysis unavailable"):
-        print("[AI_ANALYST] Judge model failed — falling back to prosecution perspective")
+    if judge_result.get("ai_unavailable") or judge_result.get("hypothesis", "").startswith("AI analysis unavailable"):
         judge_result = {
             "hypothesis": prosecution_result.get("findings", "Analysis inconclusive."),
             "mitre_tag": prosecution_result.get("mitre_tag", "N/A"),
-            "verdict": f"Prosecution assessment: {prosecution_result.get('risk_assessment', 'MEDIUM')} risk. Defense review unavailable.",
+            "verdict": f"Prosecution assessment: {prosecution_result.get('risk_assessment', 'MEDIUM')} risk. Judge model unavailable.",
             "confidence": prosecution_result.get("confidence", 50),
             "consensus_level": "FALLBACK",
-            "judge_reasoning": "Judge model unavailable — defaulting to prosecution assessment."
+            "judge_reasoning": "Judge model unavailable — defaulting to prosecution assessment.",
         }
 
-    print(f"[AI_ANALYST] Phase 2 done — Judge verdict: {judge_result.get('consensus_level', '?')} | Confidence: {judge_result.get('confidence', '?')}%")
-
-    # ── Compile Final Response ───────────────────────────────────────────────
-    final = {
-        # Standard keys (backward compatible with generate_summary)
+    return {
         "hypothesis": judge_result.get("hypothesis", "Analysis complete."),
         "mitre_tag": judge_result.get("mitre_tag", "N/A"),
         "verdict": judge_result.get("verdict", "See detailed analysis."),
-
-        # Extended adversarial context
         "confidence": judge_result.get("confidence", 50),
         "consensus_level": judge_result.get("consensus_level", "UNKNOWN"),
         "judge_reasoning": judge_result.get("judge_reasoning", ""),
-        "prosecution_summary": prosecution_result.get("findings", prosecution_result.get("hypothesis", "No prosecution narrative provided.")),
+        "prosecution_summary": prosecution_result.get("findings", "No prosecution narrative provided."),
         "prosecution_risk": prosecution_result.get("risk_assessment", "MEDIUM"),
         "prosecution_evidence": prosecution_result.get("key_evidence", ""),
-        "defense_summary": defense_result.get("findings", defense_result.get("hypothesis", "No defense narrative provided.")),
+        "defense_summary": defense_result.get("findings", "No defense narrative provided."),
         "defense_risk": defense_result.get("risk_assessment", "MEDIUM"),
         "defense_argument": defense_result.get("key_defense", ""),
         "models_used": [MODELS["prosecution"]["groq"], MODELS["defense"]["groq"], MODELS["judge"]["groq"]],
         "engine_type": "dual_adversarial",
     }
 
-    print(f"[AI_ANALYST] Dual-Model Analysis Complete: Consensus={final['consensus_level']} Confidence={final['confidence']}%")
-
-    return final
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# UNKNOWN CHAIN RESOLUTION (AI Fallback)
-# ═══════════════════════════════════════════════════════════════════════════════
 
 async def generate_address_pattern_fallback(address: str) -> Optional[dict]:
-    """
-    AI fallback for addresses that fail deterministic checksum validation.
-    Uses pattern recognition only — runs after regex/checksum pipeline fails.
-    """
-    print(f"[AI_ANALYST] Running address pattern fallback for: {address[:16]}...")
+    """AI pattern fallback after deterministic checksum validation fails."""
     system_prompt = (
-        "You are AXON's Address Intelligence Engine.\n\n"
-        "You are NOT guessing when deterministic validation already succeeded. "
-        "The deterministic engine FAILED on this address — your job is pattern "
-        "recognition to suggest the most likely address family based on prefix, "
-        "length, encoding, and known cryptocurrency address specifications.\n\n"
-        "Given a cryptocurrency address:\n"
-        "1. Analyze the syntax and prefix patterns.\n"
-        "2. Suggest the most likely address family.\n"
-        "3. List compatible blockchain networks if applicable.\n"
-        "4. Determine the likely address type.\n"
-        "5. Identify the likely encoding.\n"
-        "6. State whether checksum could not be verified (deterministic engine failed).\n"
-        "7. Determine whether AXON supports investigation (Bitcoin, Ethereum, Polygon, Solana, Tron = supported).\n"
-        "8. Produce investigator-friendly forensic notes.\n\n"
-        "Never invent on-chain activity. Never claim checksum passed if you did not verify it. "
-        "If multiple chains share the same format (e.g. EVM), explicitly state that the chain "
-        "cannot be determined from the address alone.\n"
-        "If the address is garbage or not cryptocurrency-related, set valid=false and family=Unrecognized.\n\n"
-        "Return ONLY JSON:\n"
-        "{\n"
-        '  "valid": true,\n'
-        '  "family": "Cardano",\n'
-        '  "possible_networks": ["Cardano"],\n'
-        '  "address_type": "Shelley",\n'
-        '  "encoding": "Bech32",\n'
-        '  "checksum": "Unverified",\n'
-        '  "length": 58,\n'
-        '  "prefix": "addr1",\n'
-        '  "supported": false,\n'
-        '  "forensic_notes": "...",\n'
-        '  "confidence": "AI Assisted"\n'
-        "}"
+        "You are AXON's Address Intelligence Engine. Deterministic validation FAILED on this address. "
+        "Suggest the most likely address family based on prefix, length, and encoding. "
+        "Never invent on-chain activity or claim checksum passed. Return ONLY JSON with keys: "
+        "valid, family, possible_networks, address_type, encoding, checksum, length, prefix, supported, forensic_notes, confidence."
     )
-    user_prompt = f"Address to analyze (deterministic validation failed):\n{address}"
-
     result = await _call_api(
         role="fast",
         system_prompt=system_prompt,
-        user_prompt=user_prompt,
+        user_prompt=f"Address to analyze (deterministic validation failed):\n{address}",
         temperature=0.1,
         max_tokens=400,
     )
-
-    if not isinstance(result, dict) or "family" not in result:
+    if not isinstance(result, dict) or result.get("ai_unavailable") or "family" not in result:
         return None
-    if result.get("family", "").lower() in ("unrecognized", "unknown", ""):
+    if str(result.get("family", "")).lower() in ("unrecognized", "unknown", ""):
         return None
     result["confidence"] = "AI Assisted"
     return result
 
 
 async def generate_coin_tiebreak_summary(candidates: list) -> str:
-    """Uses a fast Analytical Engine model to write a 1-sentence factual summary of multi-chain activity."""
-    print(f"[AI_ANALYST] Generating tie-break summary for {len(candidates)} active chains.")
+    """Write a 1-sentence factual summary of multi-chain activity."""
     system_prompt = (
-        "You are writing one short forensic-report sentence about an address whose "
-        "chain identity has ALREADY been determined by deterministic checksum "
-        "validation and live on-chain probing — you are not deciding the chain.\n\n"
-        "Write 1-2 sentences summarizing this for a forensic report. Do not invent "
-        "any chain, balance, or activity not present in the evidence. Do not "
-        "hedge below the given confidence tier, and do not state higher certainty "
-        "than the given tier.\n\n"
-        "Output ONLY JSON: { \"summary\": \"...\" }"
+        "Write 1-2 factual forensic sentences summarizing the active chains in JSON: "
+        '{"summary": "..."}. Do not invent any chain, balance, or activity.'
     )
-    user_prompt = f"Evidence (already computed, do not contradict it):\n- candidates: {json.dumps(candidates)}"
-    
     result = await _call_api(
         role="smart",
         system_prompt=system_prompt,
-        user_prompt=user_prompt,
+        user_prompt=f"Evidence:\n- candidates: {json.dumps(candidates)}",
         temperature=0.1,
-        max_tokens=150
+        max_tokens=150,
     )
-    
     if not isinstance(result, dict) or "summary" not in result:
         return "Multiple active chains detected, but Analytical Engine summary generation failed."
-        
     return result["summary"]
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# SMART ROUTER — Picks quick or dual analysis based on scan depth
-# ═══════════════════════════════════════════════════════════════════════════════
 
 async def analyze_entity(prompt: str, depth: str = "quick", entity_type: str = "wallet") -> dict:
-    """
-    Smart router for Analytical Engine analysis.
-    - depth="quick" → single fast model (1 API call)
-    - depth="deep"  → dual-model + judge (3 API calls)
-    """
+    """Route quick scans to single fast model and deep scans to 2+1 adversarial debate."""
     if depth == "deep":
         return await generate_dual_analysis(prompt, entity_type)
-    else:
-        return await generate_summary(prompt)
+    return await generate_summary(prompt)

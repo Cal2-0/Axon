@@ -15,3 +15,7 @@ reportlab
 aiosqlite
 asyncpg
 slowapi
+alembic
+redis
+PyJWT
+networkx

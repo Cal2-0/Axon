@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "lint": "echo 'Linting disabled for CI'",
+    "lint": "eslint src",
     "preview": "vite preview"
   },
   "dependencies": {

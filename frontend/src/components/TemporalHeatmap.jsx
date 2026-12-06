@@ -1,6 +1,19 @@
 import React from 'react';
 import { ScatterChart, Scatter, XAxis, YAxis, ZAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 
+function CustomTooltip({ active, payload }) {
+  if (active && payload && payload.length) {
+    const point = payload[0].payload;
+    return (
+      <div className="bg-[#05080f] border border-[#1e293b] p-3 rounded shadow-xl">
+        <p className="text-white font-bold mb-1">{point.dayName} at {point.x}:00 UTC</p>
+        <p className="text-[#22d3ee] font-mono text-xs">{point.z} Transactions</p>
+      </div>
+    );
+  }
+  return null;
+}
+
 export default function TemporalHeatmap({ data }) {
   if (!data || data.length === 0) {
     return (
@@ -20,19 +33,6 @@ export default function TemporalHeatmap({ data }) {
   }));
 
   const maxCount = Math.max(...data.map(d => d.count));
-
-  const CustomTooltip = ({ active, payload }) => {
-    if (active && payload && payload.length) {
-      const data = payload[0].payload;
-      return (
-        <div className="bg-[#05080f] border border-[#1e293b] p-3 rounded shadow-xl">
-          <p className="text-white font-bold mb-1">{data.dayName} at {data.x}:00 UTC</p>
-          <p className="text-[#22d3ee] font-mono text-xs">{data.z} Transactions</p>
-        </div>
-      );
-    }
-    return null;
-  };
 
   return (
     <div className="bg-[#0a0f1a] border border-[#1e293b] rounded-xl p-5">

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import { getIntelWallets, getIntelExchanges, getIntelMixers, getIntelThreats, getIntelStats } from '../api/axon';
 
 // ─── THREAT BADGE ──────────────────────────────────────────────────────────
@@ -160,21 +160,21 @@ export default function IntelligenceDatabases() {
   }, []);
 
   // Fetch wallets whenever page or search changes
-  const fetchWallets = useCallback(async (page, search) => {
-    setWalletLoading(true);
-    try {
-      const data = await getIntelWallets(search, page, PAGE_SIZE, '', '');
-      setWallets(data);
-    } catch (err) {
-      console.error("Failed to load wallets", err);
-    } finally {
-      setWalletLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    fetchWallets(walletPage, globalSearch);
-  }, [walletPage, globalSearch, fetchWallets]);
+    let active = true;
+    (async () => {
+      setWalletLoading(true);
+      try {
+        const data = await getIntelWallets(globalSearch, walletPage, PAGE_SIZE, '', '');
+        if (active) setWallets(data);
+      } catch (err) {
+        console.error("Failed to load wallets", err);
+      } finally {
+        if (active) setWalletLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [walletPage, globalSearch]);
 
   const handleSearch = (e) => {
     e.preventDefault();

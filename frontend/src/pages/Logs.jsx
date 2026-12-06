@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { searchLogs } from '../api/axon';
 
 // Deterministic micro-summary from stored signals — no API cost
@@ -120,11 +120,7 @@ export default function Logs() {
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
 
-  useEffect(() => {
-    fetchLogs('', '', '', 1);
-  }, []);
-
-  const fetchLogs = async (q, risk, type, pg = 1) => {
+  const fetchLogs = useCallback(async (q, risk, type, pg = 1) => {
     setLoading(true);
     try {
       const data = await searchLogs(q, pg, 25, type, risk);
@@ -137,7 +133,26 @@ export default function Logs() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const data = await searchLogs('', 1, 25, '', '');
+        if (!active) return;
+        setLogs(data.results || []);
+        setTotalPages(data.pages || 1);
+        setTotalCount(data.total || 0);
+        setPage(data.page || 1);
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
 
   const handleSearch = (e) => {
     e.preventDefault();

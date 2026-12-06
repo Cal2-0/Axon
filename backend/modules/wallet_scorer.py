@@ -19,43 +19,47 @@ Forensic principles:
      with known exchanges (Binance, Coinbase, etc.) gets credit for legitimacy.
   4. Volume matters — $50M through suspicious patterns is worse than $50.
 """
-import os
 import asyncio
-import httpx
-import statistics
-import time
-import math
+import binascii
+import calendar
 import hashlib
 import json as json_module
+import logging
+import math
+import os
 import random
-import binascii
+import statistics
+import time
 from collections import Counter
+
+import httpx
 from sqlalchemy.orm import Session
-from database.models import MaliciousWallet, ExchangeWallet, KnownMixer
+
+from core.config import get_alchemy_key, get_etherscan_keys, is_demo_mode
+from core.http_client import http_manager
+from core.pricing import get_token_usd_price
+from core.scoring import attach_report_metadata, persist_scan_artifacts, risk_label
 from database.db import run_sync
-from modules.ai_analyst import generate_summary, analyze_entity, generate_dual_quick_ratings
-from modules.osint_scraper import run_osint_scan
+from database.models import CandidateEntity, ExchangeWallet, InvestigationLog, KnownMixer, MaliciousWallet, VerificationReport
+from modules.ai_analyst import analyze_entity, generate_dual_quick_ratings, generate_summary
+from modules.coin_identifier import resolve_chain_identity
 from modules.defi_decoder import decode_defi_interactions
 from modules.demo_overrides import DEMO_OVERRIDES
+from modules.osint_scraper import run_osint_scan
 
+logger = logging.getLogger("axon.wallet_scorer")
 
-# ─── CACHED ETH PRICE (avoids hardcoded $3500 fallback) ───────────────────
-_last_known_eth_price = 3500.0
-
-# ─── IN-MEMORY ADDRESS CACHE (60s TTL) ───────────────────────────────
-_address_cache = {"exchange": set(), "mixer": set(), "expires": 0}
-
-# ─── API KEY HELPERS ────────────────────────────────────────────────
 
 def _get_etherscan_key():
-    keys = os.environ.get("ETHERSCAN_API_KEY", "")
-    if not keys:
-        return ""
-    key_list = [k.strip() for k in keys.split(",") if k.strip()]
-    return random.choice(key_list) if key_list else ""
+    keys = get_etherscan_keys()
+    return random.choice(keys) if keys else ""
+
 
 def _get_alchemy_key():
-    return os.environ.get("ALCHEMY_API_KEY", "")
+    return get_alchemy_key()
+
+
+_address_cache = {"exchange": set(), "mixer": set(), "expires": 0}
 
 
 # ─── ETHERSCAN HELPERS ────────────────────────────────────────────────────────
@@ -190,7 +194,7 @@ async def fetch_all_etherscan_data(client: httpx.AsyncClient, address: str, dept
                 decimals = int(tx.get("tokenDecimal", "18") or "18")
                 try:
                     val = float(tx.get("value", 0)) / (10**decimals)
-                except:
+                except (TypeError, ValueError):
                     val = 0
                 
                 # Format for frontend timeline
@@ -198,16 +202,16 @@ async def fetch_all_etherscan_data(client: httpx.AsyncClient, address: str, dept
                 if tx_hash in existing_hashes:
                     # Enrich existing tx
                     existing = existing_hashes[tx_hash]
-                    # Only enrich if it's the first token transfer in this tx, or make it a list if we wanted
                     if "token_symbol" not in existing:
                         existing["token_symbol"] = symbol
                         existing["token_value_formatted"] = val
                         existing["is_erc20"] = True
                 else:
-                    # Append new token transfer (e.g. user was a passive recipient)
+                    # Append new token transfer without polluting native ETH value sums
                     tx["token_symbol"] = symbol
                     tx["token_value_formatted"] = val
                     tx["is_erc20"] = True
+                    tx["is_erc20_only"] = True
                     all_txs.append(tx)
 
                 if symbol == "USDT":
@@ -271,14 +275,8 @@ async def fetch_forta_alerts(client: httpx.AsyncClient, address: str) -> int | N
 
 
 async def fetch_eth_price(client: httpx.AsyncClient) -> float:
-    global _last_known_eth_price
-    try:
-        res = await client.get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd", timeout=3.0)
-        price = float(res.json().get("ethereum", {}).get("usd", _last_known_eth_price))
-        _last_known_eth_price = price  # Cache last known good price
-        return price
-    except Exception:
-        return _last_known_eth_price
+    price, _ = await get_token_usd_price("ETH")
+    return price
 
 
 # ─── KNOWN MIXER CONTRACT ADDRESSES (HARDCODED BASELINE) ─────────────────────
@@ -338,7 +336,7 @@ def classify_entity(tx_history: list, address: str, eth_balance: float,
     Now also checks against the exchange address database for accurate classification.
     """
     if not tx_history:
-        return ("Not Determined", 1.0)
+        return ("EOA — No On-Chain Activity", 1.0)
 
     addr_lower = address.lower()
 
@@ -393,6 +391,10 @@ def classify_entity(tx_history: list, address: str, eth_balance: float,
     if addr_lower in ("0x0000000000000000000000000000000000000000", "0x000000000000000000000000000000000000dead"):
         return ("Null / Burn Address", 0.0)
 
+    # Known bad from DB takes precedence over behavioral heuristics
+    if wallet_db and wallet_db.threat_level == "CRITICAL":
+        return ("Confirmed Threat Actor", 1.5)
+
     # Exchange: high counterparty count + high round-trip, OR high exchange overlap
     if (total_counterparties > 90 and round_trip > 0.6) or exchange_cp_pct > 0.4:
         return ("Exchange Hot Wallet", 0.1)
@@ -404,10 +406,6 @@ def classify_entity(tx_history: list, address: str, eth_balance: float,
     # Market maker / Infrastructure: very high frequency, tighter counterparties but massive volume
     if (tx_count > 1000 and total_counterparties < 50 and round_trip > 0.8) or (total_counterparties > 40 and round_trip > 0.7 and total_out > 100):
         return ("Infrastructure / Node", 0.6)
-
-    # Known bad from DB takes precedence over behavioral guesses
-    if wallet_db and wallet_db.threat_level == "CRITICAL":
-        return ("Confirmed Threat Actor", 1.5)
 
     # Privacy mixer: equal denomination deposits + always-fresh recipients
     if top_denom_pct > 0.6 and len(in_values) > 20:
@@ -693,12 +691,16 @@ async def scan_wallet(address: str, db: Session, depth: str = "quick", case_id: 
     for tx in tx_history:
         frm = tx.get("from", "").lower()
         to = tx.get("to", "").lower()
-        try:
-            val_wei = int(tx.get("value", "0") or "0")
-            val = val_wei / 10**18
-        except (ValueError, TypeError):
+        if tx.get("is_erc20_only"):
             val = 0
             val_wei = 0
+        else:
+            try:
+                val_wei = int(tx.get("value", "0") or "0")
+                val = val_wei / 10**18
+            except (ValueError, TypeError):
+                val = 0
+                val_wei = 0
 
         if frm:
             unique_senders.add(frm)
@@ -740,6 +742,7 @@ async def scan_wallet(address: str, db: Session, depth: str = "quick", case_id: 
             if temporal_grid[day][hour] > 0:
                 temporal_activity.append({"day": day, "hour": hour, "count": temporal_grid[day][hour]})
 
+    etherscan_result["temporal_activity"] = temporal_activity
     total_received_eth = total_received_wei / 10**18
     total_sent_eth = total_sent_wei / 10**18
     total_volume_eth = total_received_eth + total_sent_eth
@@ -1099,14 +1102,7 @@ async def scan_wallet(address: str, db: Session, depth: str = "quick", case_id: 
                 
             entity_class = DEMO_OVERRIDES[address.lower()]['name']
 
-    if final_score >= 80:
-        label = "CRITICAL"
-    elif final_score >= 60:
-        label = "HIGH"
-    elif final_score >= 40:
-        label = "MEDIUM"
-    else:
-        label = "LOW"
+    label = risk_label(final_score)
 
     ml_class = "MALICIOUS" if l4 >= 80 or label == "CRITICAL" else ("SUSPICIOUS" if final_score >= 50 else "BENIGN")
 
@@ -1166,15 +1162,12 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
 
     ai_data = await analyze_entity(ai_prompt, depth=depth, entity_type="wallet")
 
-    if not isinstance(ai_data, dict) or "hypothesis" not in ai_data:
-        ai_data = _build_wallet_fallback(l1, l2, l3, l4, l5, label, entity_class, signals,
-                                          exchange_overlap_pct, mixer_overlap_pct)
-    elif ai_data.get("hypothesis", "").startswith("AI parsing unavailable"):
+    if not isinstance(ai_data, dict) or "hypothesis" not in ai_data or ai_data.get("ai_unavailable") or str(ai_data.get("hypothesis", "")).startswith(("AI analysis unavailable", "AI parsing unavailable")):
         ai_data = _build_wallet_fallback(l1, l2, l3, l4, l5, label, entity_class, signals,
                                           exchange_overlap_pct, mixer_overlap_pct)
 
-    # ── Layer 6 & 7: Independent Analytical Engine Agent Ratings ──
-    dual_ratings = await generate_dual_quick_ratings(ai_prompt, entity_type="wallet")
+    # ── Layer 6 & 7: Independent Analytical Engine Agent Ratings (Deep scan only) ──
+    dual_ratings = await generate_dual_quick_ratings(ai_prompt, entity_type="wallet") if depth == "deep" else {}
     
     print(f"[SCAN] Final: {final_score}/100 ({label}) | Entity: {entity_class}")
 
@@ -1244,9 +1237,9 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
             node_ids.add(to_addr)
 
         try:
-            value = float(tx.get("value", 0)) / 10**18
-        except:
-            value = 0
+            value = 0.0 if tx.get("is_erc20_only") else float(tx.get("value", 0)) / 10**18
+        except (TypeError, ValueError):
+            value = 0.0
 
         graph_edges.append({"source": frm, "target": to_addr, "value": value, "hash": tx.get("hash", "")})
 
@@ -1264,7 +1257,6 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
     if depth != "deep":
         defi_interactions = await decode_defi_interactions(tx_history)
         
-    from modules.coin_identifier import resolve_chain_identity
     address_intel = await resolve_chain_identity(address, ai_fallback=False)
     
     first_str = etherscan_result.get("first_tx_date")
@@ -1272,8 +1264,8 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
     wallet_age_days = "Unavailable"
     if first_str and last_str:
         try:
-            t1 = time.mktime(time.strptime(first_str, '%Y-%m-%d %H:%M:%S'))
-            t2 = time.mktime(time.strptime(last_str, '%Y-%m-%d %H:%M:%S'))
+            t1 = calendar.timegm(time.strptime(first_str, '%Y-%m-%d %H:%M:%S'))
+            t2 = calendar.timegm(time.strptime(last_str, '%Y-%m-%d %H:%M:%S'))
             wallet_age_days = str(max(0, int((t2 - t1) / 86400))) + " days"
         except Exception:
             pass
@@ -1347,8 +1339,8 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
                 "mitre_tag": ai_data.get("mitre_tag", ""),
                 "verdict": ai_data.get("verdict", "")
             },
-            "githubMentions": osint_data.get("details", {}).get("github_mentions", []),
-            "redditMentions": osint_data.get("details", {}).get("reddit_mentions", []),
+            "githubMentions": osint_data.get("details", {}).get("github", []),
+            "redditMentions": osint_data.get("details", {}).get("reddit", []),
             "aliases": [wallet_db.label] if wallet_db else [],
             "walletMentions": (forta_count * 2) if forta_count is not None else "Data Not Available"
         },
@@ -1387,113 +1379,62 @@ Use ALL of this evidence to form a comprehensive forensic assessment. Weigh beha
     }
 
     # ── Server-Side Hash & Report Metadata (tamper-proof) ──
-    import uuid
-    report_meta = {
-        "report_id": f"AXON-W-{int(time.time())}-{address[:8]}-{uuid.uuid4().hex[:6]}",
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "generated_timestamp": time.time(),
-        "scan_depth": depth,
-        "entity_address": address.lower(),
-        "entity_type": "wallet",
-        "engine_version": "2.0",
-        "examiner_name": examiner_name,
-        "agency": agency,
-        "case_reference": case_reference,
-    }
-    # Hash over sorted JSON for deterministic output
-    hash_payload = json_module.dumps(response_data, sort_keys=True, default=str)
-    report_meta["sha256_hash"] = hashlib.sha256(hash_payload.encode()).hexdigest()
-    report_meta["hash_algorithm"] = "SHA-256"
-    report_meta["hash_scope"] = "Full response_data payload (sorted keys, pre-metadata)"
-    response_data["report_metadata"] = report_meta
-    
-    # --- Save to InvestigationLog ---
-    try:
-        log_entry = InvestigationLog(
-            entity_address=address.lower(),
-            entity_type="wallet",
-            chain="ETH",
-            scan_timestamp=time.time(),
-            risk_score=final_score,
-            entity_class=entity_class,
-            triggered_signals=[{"reason": s[0], "icon": s[1], "layer": s[2], "confidence": s[3] if len(s)>3 else "Medium", "source": s[4] if len(s)>4 else "On-chain Heuristic"} for s in signals],
-            scan_depth=depth,
-            case_id=case_id,
-            raw_data=response_data
-        )
-        db.add(log_entry)
-        
-        # Save independent verifiable report immutably
-        report_entry = VerificationReport(
-            report_id=report_meta["report_id"],
-            report_hash=report_meta["sha256_hash"],
-            entity_address=address.lower(),
-            entity_type="wallet",
-            risk_score=final_score,
-            scan_timestamp=time.time(),
-            scan_depth=depth
-        )
-        db.add(report_entry)
-        
-        # Auto-update Threat DB Candidate queue for HIGH/CRITICAL findings
-        if final_score >= 60:
-            candidate = CandidateEntity(
-                address=address.lower(),
-                label=entity_class,
-                category="Wallet",
-                source="Axon Bulk Scanner Auto-Detection",
-                confidence=final_score,
-                chain="ETH",
-                status="pending"
-            )
-            # Avoid inserting duplicates
-            def _check_candidate():
-                return db.query(CandidateEntity).filter_by(address=address.lower()).first()
-            existing = await run_sync(_check_candidate)
-            if not existing:
-                db.add(candidate)
+    scan_ts = time.time()
+    report_meta = attach_report_metadata(
+        response_data,
+        prefix="AXON-W",
+        address=address.lower(),
+        scan_timestamp=scan_ts,
+        node_sources=["Etherscan v2", "Alchemy RPC", "Forta Network"],
+        examiner_name=examiner_name,
+        agency=agency,
+        case_reference=case_reference,
+    )
 
-        # ── Auto-Learn: Promote CRITICAL findings directly to MaliciousWallet DB ──
-        if final_score >= 80 and not wallet_db:
-            try:
-                new_threat = MaliciousWallet(
-                    address=address.lower(),
-                    label=f"Auto-Detected: {entity_class}",
-                    category="Auto-Detected",
-                    chain="ETH",
-                    amount_usd=f"~${total_volume_eth * eth_price:,.0f}",
-                    threat_level="CRITICAL" if final_score >= 90 else "HIGH",
-                    sanctioned=False,
-                    last_active=last_seen,
-                    risk_score=final_score,
-                    description=f"Auto-detected by Axon scan engine. Entity class: {entity_class}. "
-                               f"L1={l1}, L2={l2}, L3={l3}, L4={l4}, L5={l5}. "
-                               f"Top signals: {', '.join(s[0][:60] for s in signals[:3])}",
-                    tags=["auto-detected", entity_class.lower().replace(" ", "-")],
-                    first_seen=first_seen,
-                    total_received_eth=f"{total_received_eth:.4f}",
-                    total_sent_eth=f"{total_sent_eth:.4f}",
-                    tx_count=tx_count,
-                    counterparties=counterparties,
-                    source="axon-auto-detect",
-                    confidence=final_score,
-                )
-                def _check_and_add_threat():
-                    existing_threat = db.query(MaliciousWallet).filter_by(address=address.lower()).first()
-                    if not existing_threat:
-                        db.add(new_threat)
-                        return True
-                    return False
-                added = await run_sync(_check_and_add_threat)
-                if added:
-                    print(f"[SCAN] AUTO-LEARNED: {address} added to MaliciousWallet DB (score={final_score}, class={entity_class})")
-            except Exception as e:
-                print(f"[SCAN] Auto-learn error: {e}")
-                
-        await run_sync(db.commit)
-    except Exception as e:
-        print(f"[SCAN] Error saving to investigation_log: {e}")
-        await run_sync(db.rollback)
+    # --- Save to InvestigationLog & Candidate queue (no unreviewed MaliciousWallet auto-promotion) ---
+    if not _collection_errors:
+        def _persist_sync():
+            triggered = [
+                {"reason": s[0], "icon": s[1], "layer": s[2], "confidence": s[3] if len(s) > 3 else "Medium", "source": s[4] if len(s) > 4 else "On-chain Heuristic"}
+                for s in signals
+            ]
+            persist_scan_artifacts(
+                db,
+                address=address.lower(),
+                entity_type="wallet",
+                chain="ETH",
+                scan_depth=depth,
+                risk_score=final_score,
+                entity_class=entity_class,
+                triggered_signals=triggered,
+                response_data=response_data,
+                report_metadata=report_meta,
+                scan_timestamp=scan_ts,
+                case_id=case_id,
+            )
+            if final_score >= 60:
+                existing = db.query(CandidateEntity).filter_by(address=address.lower()).first()
+                if not existing:
+                    db.add(CandidateEntity(
+                        address=address.lower(),
+                        label=entity_class,
+                        category="Wallet",
+                        source="Axon Behavioral Engine Candidate",
+                        confidence=final_score,
+                        chain="ETH",
+                        status="pending",
+                        discovered_at=scan_ts,
+                        auto_detected=True,
+                    ))
+                    db.commit()
+
+        try:
+            await run_sync(_persist_sync)
+        except Exception as exc:
+            logger.error("Error saving wallet scan to DB: %s", exc)
+            await run_sync(db.rollback)
+    else:
+        logger.warning("Skipping DB cache persistence for %s due to collection errors: %s", address, _collection_errors)
 
     return response_data
 

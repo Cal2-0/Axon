@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { listCases, createCase } from '../api/axon';
 import { useNavigate } from 'react-router-dom';
 
@@ -15,11 +15,7 @@ export default function Cases() {
   const [statusFilter, setStatusFilter] = useState('All');
   const navigate = useNavigate();
 
-  useEffect(() => {
-    fetchCases();
-  }, [statusFilter]);
-
-  const fetchCases = async () => {
+  const fetchCases = useCallback(async () => {
     try {
       setLoading(true);
       const data = await listCases();
@@ -33,7 +29,23 @@ export default function Cases() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [statusFilter]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const data = await listCases();
+        if (!active) return;
+        setCases(statusFilter !== 'All' ? data.filter(c => c.status === statusFilter) : data);
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [statusFilter]);
 
   const handleCreateCase = async (e) => {
     e.preventDefault();

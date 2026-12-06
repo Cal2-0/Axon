@@ -21,12 +21,15 @@ This approach has two critical failure modes:
 
 ## The AXON Solution
 
-AXON is an advanced behavioral forensics tool designed to identify on-chain threats dynamically. At its core is a proprietary **5-Stage Mathematical Analytical Engine** that evaluates raw on-chain data across 5 completely different behavioral vectors (A1-A5). 
+AXON is an open, inspectable behavioral blockchain forensics platform that evaluates raw on-chain telemetry across 5 deterministic analytical vectors (`L1–L5` for wallets, `A1–A5` for contracts).
 
-- **Universal Multi-Chain Support:** Automatically identifies and seamlessly queries EVM, Bitcoin, Solana, and TRON networks.
-- **Smart Contract Audits:** Implements static analysis (Slither), live protocol security (GoPlus), and brute-force 4-byte signature decoding for unverified smart contracts.
-- **Bulk Batch Processing:** Handles high-volume asynchronous queries for institutional and law enforcement compliance teams.
-- **Forensic PDF Engine:** Dynamically generates strictly formatted, legally-sound PDF reports containing cryptographic Evidence Integrity hashes.
+- **Universal Multi-Chain Support:** Deterministically identifies and queries EVM, Bitcoin, Solana, and TRON networks.
+- **Smart Contract Audits:** Implements source regex pattern checks, live protocol security (GoPlus), and 4-byte signature decoding (Openchain) for smart contracts.
+- **Taint & Flow Tracing:** Supports bounded BFS tracing plus Poison, Haircut, and FIFO taint propagation models across normalized transfers.
+- **Bulk Batch Processing:** Handles asynchronous queries with concurrency throttling, Jaccard counterparty similarity clustering, and triage exports.
+- **Forensic PDF & Evidence Vault:** Generates ReportLab PDF reports with canonical SHA-256 hashes, Ed25519 signatures, Merkle evidence roots, and hash-chained audit logs.
+
+> **Evidentiary Principle:** LLM synthesis (Groq / xAI / OpenRouter) is strictly **analyst-assist only** (non-evidentiary) and is always displayed alongside raw deterministic metrics.
 
 ## Further Reading
 For a deep-dive into the proprietary 5-Stage Mathematical Model, Cross-Chain engine, and 12-Section PDF Architecture, please review the [TECHNICAL_LEARNING.md](./TECHNICAL_LEARNING.md) guide included in this repository.
@@ -117,7 +120,7 @@ Both the **Smart Contract Scanner** and the **Wallet Investigator** are powered 
 | **L1** | Behavioral Telemetry | 30% | Transaction rhythm, round-denomination detection, accumulate-then-drain patterns, bot fingerprinting |
 | **L2** | Graph Topology | 25% | Fan-out/fan-in ratios, star topology detection, 1-hop contamination trace from known threat actors |
 | **L3** | Economic Signals | 20% | Velocity spikes, peel chain structuring, dormancy-then-spike patterns, pass-through analysis |
-| **L4** | Attribution Intelligence | 15% | Cross-reference against 13,847+ entity threat corpus, OFAC sanctions, Forta Network alerts |
+| **L4** | Attribution Intelligence | 15% | Cross-reference against 13,518 entity threat corpus, OFAC sanctions, Forta Network alerts |
 | **L5** | Adversarial AI Interpreter | 10% | 3-Agent AI debate (Prosecutor vs Defense vs Judge) delivering the final hypothesis |
 
 ---
@@ -132,7 +135,7 @@ Both the **Smart Contract Scanner** and the **Wallet Investigator** are powered 
 | **DuckDuckGo/OSINT** | Live threat intelligence scraping on Reddit/GitHub | Web Scraping |
 | **Openchain 4Byte** | Decoding unverified contract calldata | REST API |
 | **Groq Engine** | Multi-Agent AI Debate System (Llama 3 / Mixtral) | REST API |
-| **Axon Threat DB** | 13,847+ curated threat entities | SQLite (SQLAlchemy) |
+| **Axon Threat DB** | 13,518 malicious wallets · 31 exchanges · 20 mixers · 13 threat actors | SQLite / PostgreSQL (SQLAlchemy) |
 
 ---
 
@@ -140,12 +143,12 @@ Both the **Smart Contract Scanner** and the **Wallet Investigator** are powered 
 
 | Layer | Technology |
 |-------|-----------|
-| Frontend | React 18 · TailwindCSS · Vite · D3.js |
-| Backend | Python · FastAPI · Uvicorn · SQLAlchemy |
-| Database | SQLite (axon_intel.db) |
-| AI/ML | Groq Cloud (Multi-Agent Architecture) |
-| Rate Limiting | slowapi (IP-based token bucket) |
-| Deployment | Netlify (frontend) · Render (backend) |
+| Frontend | React 19 · TailwindCSS · Vite 8 · D3.js · Recharts |
+| Backend | Python 3.13 · FastAPI · Uvicorn · SQLAlchemy 2.0 |
+| Database | SQLite (`axon_intel.db`) / PostgreSQL |
+| AI/ML (Assist Only) | Groq · xAI Grok · OpenRouter (Multi-Agent Challenge Mode) |
+| Rate Limiting | slowapi (IP/key token bucket) |
+| Deployment | Netlify / Vercel (frontend) · Render / Docker Compose (backend) |
 
 ---
 

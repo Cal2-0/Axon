@@ -92,16 +92,22 @@ def _get_volume(result: dict) -> float:
 
 def _get_tx_count(result: dict) -> int:
     val = result.get("data", {}).get("identity", {}).get("txCount", 0)
-    if isinstance(val, int): return val
-    try: return int(val)
-    except: return 0
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _get_counterparty_count(result: dict) -> int:
     val = result.get("data", {}).get("identity", {}).get("uniqueCounterparties", 0)
-    if isinstance(val, int): return val
-    try: return int(val)
-    except: return 0
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _has_mixer(result: dict) -> bool:
@@ -393,6 +399,7 @@ def compute_similarity_matrix(results: List[dict], min_score: float = 0.1) -> Li
         addr = r.get("address", "")
         addr_counterparties[addr] = _extract_counterparties(r)
     
+    addr_to_result = {r.get("address"): r for r in results}
     addresses = list(addr_counterparties.keys())
     pairs = []
     
@@ -413,7 +420,6 @@ def compute_similarity_matrix(results: List[dict], min_score: float = 0.1) -> Li
             jaccard = len(intersection) / len(union)
             
             if jaccard >= min_score:
-                # Classify the similarity
                 if jaccard >= 0.7:
                     classification = "Likely Same Actor"
                 elif jaccard >= 0.4:
@@ -429,8 +435,8 @@ def compute_similarity_matrix(results: List[dict], min_score: float = 0.1) -> Li
                     "score": round(jaccard, 3),
                     "shared_count": len(intersection),
                     "classification": classification,
-                    "label_a": _get_label(next((r for r in results if r.get("address") == addresses[i]), {})),
-                    "label_b": _get_label(next((r for r in results if r.get("address") == addresses[j]), {})),
+                    "label_a": _get_label(addr_to_result.get(addresses[i], {})),
+                    "label_b": _get_label(addr_to_result.get(addresses[j], {})),
                 })
     
     pairs.sort(key=lambda x: -x["score"])
@@ -456,11 +462,19 @@ def merge_timelines(results: List[dict]) -> List[dict]:
             except (ValueError, TypeError):
                 continue
             
-            value = tx.get("value", "0")
-            try:
-                value_eth = int(value) / 1e18 if isinstance(value, (int, str)) and str(value).isdigit() else 0
-            except:
-                value_eth = 0
+            if tx.get("nativeAmount") is not None:
+                try:
+                    value_native = float(str(tx.get("nativeAmount", "0")).replace(",", ""))
+                except (TypeError, ValueError):
+                    value_native = 0.0
+            elif tx.get("is_erc20_only"):
+                value_native = 0.0
+            else:
+                value = tx.get("value", "0")
+                try:
+                    value_native = int(value) / 1e18 if isinstance(value, (int, str)) and str(value).isdigit() else 0.0
+                except (TypeError, ValueError):
+                    value_native = 0.0
             
             to_addr = tx.get("to", "") or tx.get("recipient", "")
             from_addr = tx.get("from", "") or tx.get("sender", "")
@@ -473,10 +487,11 @@ def merge_timelines(results: List[dict]) -> List[dict]:
                 "label": label,
                 "chain": chain,
                 "type": "inflow" if is_inflow else "outflow",
-                "value_eth": round(value_eth, 4),
+                "value_eth": round(value_native, 4),
+                "native_symbol": tx.get("nativeSymbol") or chain,
                 "counterparty": from_addr if is_inflow else to_addr,
                 "tx_hash": tx.get("hash", "")[:16] + "..." if tx.get("hash") else "",
-                "token_symbol": tx.get("token_symbol"),
+                "token_symbol": tx.get("token_symbol") or tx.get("tokenSymbol"),
                 "token_value_formatted": tx.get("token_value_formatted")
             })
     

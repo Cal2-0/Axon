@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import { getCase, getCaseLogs, generateMasterReport, updateCase, deleteCase, removeCaseEntity, addCaseNote, getCaseTimeline, API_BASE } from '../api/axon';
+import { getCase, getCaseLogs, generateMasterReport, updateCase, deleteCase, removeCaseEntity, addCaseNote, getCaseTimeline, exportCaseStix, API_BASE } from '../api/axon';
 import WalletInvestigation from './WalletInvestigation';
 import ContractInvestigation from './ContractInvestigation';
 import BulkInvestigation from './BulkInvestigation';
@@ -285,21 +285,25 @@ export default function CaseDashboard() {
   useEffect(() => {
     if (!caseId) return;
     
+    let active = true;
     const fetchLogsSilent = async () => {
+      setLogsLoading(true);
       try {
         const data = await getCaseLogs(caseId);
-        setCaseLogs(data);
+        if (active) setCaseLogs(data);
       } catch (err) {
         console.error("Failed to load case logs:", err);
+      } finally {
+        if (active) setLogsLoading(false);
       }
     };
-    
-    setLogsLoading(true);
-    fetchLogsSilent().finally(() => setLogsLoading(false));
-    
-    // Poll logs every 5s silently
+
+    fetchLogsSilent();
     const interval = setInterval(fetchLogsSilent, 5000);
-    return () => clearInterval(interval);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, [caseId]);
 
   if (loading) {
@@ -464,6 +468,25 @@ export default function CaseDashboard() {
                 className="px-4 py-2 text-sm font-bold bg-gradient-to-r from-blue-600/20 to-cyan-600/20 border border-blue-500/40 text-blue-400 hover:from-blue-600 hover:to-cyan-600 hover:text-white rounded-lg transition-all flex items-center gap-2"
               >
                 <span>🧠</span> Generate AI Case Data
+              </button>
+              <button
+                onClick={async () => {
+                  const stix = await exportCaseStix(caseData.id);
+                  const blob = new Blob([JSON.stringify(stix, null, 2)], { type: 'application/json' });
+                  const a = document.createElement('a');
+                  a.href = URL.createObjectURL(blob);
+                  a.download = `case-${caseData.id}-stix2.1.json`;
+                  a.click();
+                }}
+                className="px-3 py-2 text-xs font-mono font-bold bg-axon-card border border-axon-border text-axon-cyan hover:border-axon-cyan rounded-lg"
+              >
+                STIX 2.1
+              </button>
+              <button
+                onClick={() => window.open(`${API_BASE}/cases/${caseData.id}/export/bundle`, '_blank')}
+                className="px-3 py-2 text-xs font-mono font-bold bg-axon-card border border-axon-border text-axon-green hover:border-axon-green rounded-lg"
+              >
+                Evidence ZIP
               </button>
             </>
           )}

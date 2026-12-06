@@ -7,7 +7,7 @@ import base58
 import bech32
 from eth_utils import is_address, is_checksum_address
 
-with open(os.path.join(os.path.dirname(__file__), "verified_domains.json"), "r") as f:
+with open(os.path.join(os.path.dirname(__file__), "verified_domains.json"), "r", encoding="utf-8") as f:
     VERIFIED_DOMAINS = json.load(f)
 
 BECH32M_CONST = 0x2BC830A3
@@ -406,7 +406,7 @@ def analyze_address_format(address: str) -> Dict[str, Any]:
                 "encoding": "Bech32" if spec == "bech32" else "Bech32m",
                 "checksum": "Valid",
                 "prefix": "addr1",
-                "supported": True,
+                "supported": False,
                 "axon_support": axon,
                 "forensic_notes": "This address matches the Cardano Shelley-era specification using Bech32 encoding.",
                 "privacy": "Medium",
@@ -425,7 +425,7 @@ def analyze_address_format(address: str) -> Dict[str, Any]:
             "encoding": "Base58",
             "checksum": "Unknown",
             "prefix": address[:2] if address.startswith("Ae2") else "DdzFF",
-            "supported": True,
+            "supported": False,
             "axon_support": axon,
             "forensic_notes": "This address matches the Cardano Byron-era specification.",
             "privacy": "Low",
@@ -449,7 +449,7 @@ def analyze_address_format(address: str) -> Dict[str, Any]:
                     "encoding": "Bech32",
                     "checksum": "Valid",
                     "prefix": f"{hrp}1",
-                    "supported": True,
+                    "supported": False,
                     "axon_support": axon,
                     "forensic_notes": f"This address matches the {capitalized_hrp} specification.",
                     "privacy": "Low",
@@ -468,7 +468,7 @@ def analyze_address_format(address: str) -> Dict[str, Any]:
             "encoding": "Base58 (Custom Alphabet)",
             "checksum": "Assumed Valid",
             "prefix": "r",
-            "supported": True,
+            "supported": False,
             "axon_support": axon,
             "forensic_notes": "This address matches the Ripple (XRP) specification.",
             "privacy": "Low",
@@ -488,7 +488,7 @@ def analyze_address_format(address: str) -> Dict[str, Any]:
                 "encoding": "Base58Check",
                 "checksum": "Valid",
                 "prefix": "X",
-                "supported": True,
+                "supported": False,
                 "axon_support": axon,
                 "forensic_notes": "This address matches the Dash specification.",
                 "privacy": "High",

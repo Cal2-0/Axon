@@ -4,7 +4,7 @@ Handles DB queries for intelligence pages.
 """
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
-from database.models import MaliciousWallet, ExchangeWallet, KnownMixer, ThreatActor
+from database.models import AttributionRecord, ExchangeWallet, KnownMixer, MaliciousWallet, ThreatActor
 from schemas.models import PaginatedWallets
 
 def get_wallets(db: Session, query: str = "", page: int = 1, limit: int = 50, category: str = "", threat: str = "") -> PaginatedWallets:
@@ -81,3 +81,49 @@ def get_stats(db: Session):
         "known_mixers": db.query(KnownMixer).count(),
         "threat_actors": db.query(ThreatActor).count(),
     }
+
+
+def lookup_attribution(db: Session, address: str) -> dict:
+    """Resolve an address against AttributionRecord, MaliciousWallet, ExchangeWallet, and KnownMixer."""
+    norm = (address or "").strip().lower()
+    if not norm:
+        return {"is_known": False}
+
+    attr = db.query(AttributionRecord).filter(AttributionRecord.address.ilike(norm)).first()
+    if attr:
+        return {
+            "is_known": True,
+            "name": attr.entity_name,
+            "type": attr.entity_type,
+            "risk_level": attr.risk_level,
+        }
+
+    mw = db.query(MaliciousWallet).filter(MaliciousWallet.address.ilike(norm)).first()
+    if mw:
+        return {
+            "is_known": True,
+            "name": mw.label,
+            "type": mw.category,
+            "risk_level": mw.threat_level,
+        }
+
+    mixer = db.query(KnownMixer).filter(KnownMixer.address.ilike(norm)).first()
+    if mixer:
+        return {
+            "is_known": True,
+            "name": mixer.name,
+            "type": mixer.type or "Mixer",
+            "risk_level": mixer.risk_level,
+        }
+
+    for ex in db.query(ExchangeWallet).all():
+        addrs = [str(a).lower() for a in (ex.addresses or [])]
+        if norm in addrs:
+            return {
+                "is_known": True,
+                "name": ex.name,
+                "type": ex.type or "Exchange",
+                "risk_level": "LOW",
+            }
+
+    return {"is_known": False}

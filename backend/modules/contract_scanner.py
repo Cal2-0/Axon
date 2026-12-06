@@ -38,24 +38,34 @@ Forensic principles for contracts:
      code-level checks (A1/A2) and topology (A4) are similar across most contracts.
      What distinguishes Chainlink from SafeMoon is REPUTATION and ATTRIBUTION.
 """
-import os
-import httpx
 import asyncio
-import statistics
-import json
-import time
 import hashlib
+import json
+import logging
+import os
+import random
+import statistics
+import time
+
+import httpx
 from sqlalchemy.orm import Session
-from database.models import MaliciousWallet, ExchangeWallet, KnownMixer, InvestigationLog, CandidateEntity
+
+from core.config import get_etherscan_keys
+from core.http_client import http_manager
+from core.scoring import attach_report_metadata, persist_scan_artifacts, risk_label
 from database.db import run_sync
-from modules.wallet_scorer import fetch_forta_alerts, fetch_all_etherscan_data, _load_known_addresses
-from modules.ai_analyst import generate_summary, analyze_entity, generate_dual_quick_ratings
+from database.models import CandidateEntity, ExchangeWallet, InvestigationLog, KnownMixer, MaliciousWallet, VerificationReport
+from modules.ai_analyst import analyze_entity, generate_dual_quick_ratings, generate_summary
 from modules.defi_decoder import decode_defi_interactions
+from modules.wallet_scorer import _load_known_addresses, fetch_all_etherscan_data, fetch_forta_alerts
+
+logger = logging.getLogger("axon.contract_scanner")
 
 
 def _get_etherscan_key():
     """Read key at call time, not import time."""
-    return os.environ.get("ETHERSCAN_API_KEY", "")
+    keys = get_etherscan_keys()
+    return keys[0] if keys else ""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -296,59 +306,57 @@ def _map_mitre_tag(axis: dict, signals: list, protocol_class: dict) -> str:
 # DATA FETCHERS
 # ═══════════════════════════════════════════════════════════
 
-async def fetch_etherscan_source(client: httpx.AsyncClient, address: str) -> dict:
-    """Fetch verified source code, ABI, and compiler info from Etherscan."""
+async def fetch_etherscan_source(client: httpx.AsyncClient, address: str, chain_id: str = "1") -> dict:
+    """Fetch verified source code, ABI, and compiler info from Etherscan v2 with retries."""
     key = _get_etherscan_key()
     if not key:
-        print("[CONTRACT] WARNING: ETHERSCAN_API_KEY is EMPTY")
-        return {"source": "", "abi": "[]", "name": "Data Not Available", "compiler": "N/A", "proxy": False, "license": "Data Not Available"}
+        logger.warning("ETHERSCAN_API_KEY is empty; cannot verify contract source")
+        return {"source": "", "abi": "[]", "name": "Data Not Available", "compiler": "N/A", "proxy": False, "license": "Data Not Available", "verified": False}
 
-    url = f"https://api.etherscan.io/v2/api?chainid=1&module=contract&action=getsourcecode&address={address}&apikey={key}"
+    url = f"https://api.etherscan.io/v2/api?chainid={chain_id}&module=contract&action=getsourcecode&address={address}&apikey={key}"
     try:
-        res = await client.get(url)
-        data = res.json()
-        if data.get("status") == "1" and "result" in data and len(data["result"]) > 0:
+        data = await http_manager.get_json(url, provider="etherscan", timeout=12.0, retries=2)
+        if isinstance(data, dict) and data.get("status") == "1" and data.get("result"):
             r = data["result"][0]
-            # Some unverified contracts return ABI="Contract source code not verified"
-            if r.get("ABI") and r.get("ABI") != "Contract source code not verified":
+            source_str = (r.get("SourceCode") or "").strip()
+            abi_str = (r.get("ABI") or "").strip()
+            has_verified_abi = bool(abi_str and abi_str != "Contract source code not verified" and abi_str != "[]")
+            is_verified = bool(source_str) or has_verified_abi
+            if is_verified:
                 return {
-                    "source": r.get("SourceCode", ""),
-                    "abi": r.get("ABI", "[]"),
-                    "name": r.get("ContractName", "Data Not Available"),
-                    "compiler": r.get("CompilerVersion", "N/A"),
+                    "source": source_str,
+                    "abi": abi_str or "[]",
+                    "name": r.get("ContractName") or "Data Not Available",
+                    "compiler": r.get("CompilerVersion") or "N/A",
                     "proxy": r.get("Proxy", "0") == "1",
-                    "license": r.get("LicenseType", "Data Not Available")
+                    "license": r.get("LicenseType") or "Data Not Available",
+                    "verified": True,
                 }
-    except Exception as e:
-        print(f"[CONTRACT] Etherscan source error: {e}")
+    except Exception as exc:
+        logger.warning("Etherscan source fetch error for %s: %s", address, exc)
 
-    return {"source": "", "abi": "[]", "name": "Data Not Available", "compiler": "N/A", "proxy": False, "license": "Data Not Available"}
+    return {"source": "", "abi": "[]", "name": "Data Not Available", "compiler": "N/A", "proxy": False, "license": "Data Not Available", "verified": False}
 
-
-import os
-import random
 
 async def fetch_goplus_security(client: httpx.AsyncClient, address: str, chain_id: str = "1") -> dict:
     """Fetch live token security indicators from GoPlus Labs."""
     url = f"https://api.gopluslabs.io/api/v1/token_security/{chain_id}?contract_addresses={address.lower()}"
-    headers = {"User-Agent": "Axon/2.0"}
-    
+    headers = {"User-Agent": "Axon/2.1"}
+
     goplus_keys_env = os.getenv("GOPLUS_API_KEY", "")
     if goplus_keys_env:
         key_list = [k.strip() for k in goplus_keys_env.split(",") if k.strip()]
         if key_list:
-            goplus_key = random.choice(key_list)
-            headers["Authorization"] = f"Bearer {goplus_key}"
-        
+            headers["Authorization"] = f"Bearer {random.choice(key_list)}"
+
     try:
-        res = await client.get(url, headers=headers, timeout=10.0)
-        data = res.json()
-        if data.get("code") == 1 and data.get("result"):
+        data = await http_manager.get_json(url, provider="goplus", headers=headers, timeout=10.0, retries=1)
+        if isinstance(data, dict) and data.get("code") == 1 and data.get("result"):
             token_data = data["result"].get(address.lower())
             if token_data:
                 return token_data
-    except Exception as e:
-        print(f"[CONTRACT] GoPlus error: {e}")
+    except Exception as exc:
+        logger.warning("GoPlus fetch error for %s: %s", address, exc)
     return {}
 
 
@@ -361,8 +369,6 @@ async def scan_contract(address: str, db: Session, depth: str = "quick", case_id
     Full forensic contract scan using the 5-Axis Behavioral Engine v3.0.
     Returns a structured dict consumed by the frontend.
     """
-    import time
-    from database.models import InvestigationLog, CandidateEntity, VerificationReport
     
     # --- Cache Check ---
     def _fetch_recent_log():
@@ -405,7 +411,7 @@ async def scan_contract(address: str, db: Session, depth: str = "quick", case_id
     # ── Step 1: Parallel Data Fetch ──────────────────────
     async with httpx.AsyncClient(timeout=45.0) as client:
         etherscan, goplus, forta_count, tx_data = await asyncio.gather(
-            fetch_etherscan_source(client, address),
+            fetch_etherscan_source(client, address, chain_id=chain_id),
             fetch_goplus_security(client, address, chain_id),
             fetch_forta_alerts(client, address),
             fetch_all_etherscan_data(client, address, depth=depth),
@@ -432,7 +438,7 @@ async def scan_contract(address: str, db: Session, depth: str = "quick", case_id
     if goplus and goplus.get("token_name"):
         name = goplus.get("token_name")
 
-    is_verified = bool(etherscan.get("source"))
+    is_verified = bool(etherscan.get("verified") or etherscan.get("source"))
     is_proxy = goplus.get("is_proxy") == "1" or etherscan.get("proxy", False)
     source_code = etherscan.get("source", "")
 
@@ -578,7 +584,7 @@ async def scan_contract(address: str, db: Session, depth: str = "quick", case_id
             elif cv < 0.25:
                 axis["A3"] = max(axis["A3"], 60)
                 signals.append(f"Semi-uniform deposit pattern (CV={cv:.3f})")
-        except:
+        except Exception:
             pass
 
     # Drain pattern: heavy outflow after accumulation
@@ -815,17 +821,14 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
     ai_data = await analyze_entity(ai_prompt, depth=depth, entity_type="contract")
 
     # Validate Analytical Engine response has the expected keys
-    if not isinstance(ai_data, dict) or "hypothesis" not in ai_data:
-        print(f"[CONTRACT] Analytical Engine returned unexpected format: {type(ai_data)} — using fallback")
-        ai_data = _build_fallback(axis, label, name, signals, is_known_exchange, protocol_class, mitre_tag)
-    elif ai_data.get("hypothesis", "").startswith("AI parsing unavailable"):
+    if not isinstance(ai_data, dict) or "hypothesis" not in ai_data or ai_data.get("ai_unavailable") or str(ai_data.get("hypothesis", "")).startswith(("AI analysis unavailable", "AI parsing unavailable")):
         ai_data = _build_fallback(axis, label, name, signals, is_known_exchange, protocol_class, mitre_tag)
 
     # Force MITRE tag to evidence-driven value (don't trust LLM to set it)
     ai_data["mitre_tag"] = mitre_tag
 
-    # ── Layer 6 & 7: Independent Analytical Engine Agent Ratings ──
-    dual_ratings = await generate_dual_quick_ratings(ai_prompt, entity_type="contract")
+    # ── Layer 6 & 7: Independent Analytical Engine Agent Ratings (Deep scan only) ──
+    dual_ratings = await generate_dual_quick_ratings(ai_prompt, entity_type="contract") if depth == "deep" else {}
 
     # ═══════════════════════════════════════════════════════
     # FORMAT GOPLUS CHECKS FOR UI
@@ -933,7 +936,7 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
 
         try:
             value = float(tx.get("value", 0)) / 10**18
-        except:
+        except (TypeError, ValueError):
             value = 0
 
         graph_edges.append({"source": frm, "target": to_addr, "value": value, "hash": tx.get("hash", "")})
@@ -945,10 +948,10 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
             abi = json.loads(abi_raw)
         else:
             abi = abi_raw
-    except:
+    except (TypeError, ValueError):
         abi = []
         
-    defi_interactions = await decode_defi_interactions(etherscan.get("normal_txs", []))
+    defi_interactions = await decode_defi_interactions(tx_history)
 
     # If ABI is empty, add 4byte decoded functions
     if not abi and defi_interactions:
@@ -966,6 +969,23 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
                 "stateMutability": "4byte decoded"
             })
             
+    from core.contract_bytecode import analyze_evm_bytecode, fetch_sourcify_verification, inspect_proxy_slots
+
+    sourcify_info, proxy_info = await asyncio.gather(
+        fetch_sourcify_verification(address, chain_id),
+        inspect_proxy_slots(address, chain_id),
+        return_exceptions=True,
+    )
+    if not isinstance(sourcify_info, dict):
+        sourcify_info = {"verified": False, "source": "sourcify_v2"}
+    if not isinstance(proxy_info, dict):
+        proxy_info = {"executed": False, "is_proxy": False}
+
+    bytecode_info = analyze_evm_bytecode(proxy_info.get("runtime_bytecode", ""))
+    combined_static_checks = regex_pattern_checks(source_code) + list(bytecode_info.get("findings") or [])
+    if proxy_info.get("is_proxy") and not is_proxy:
+        is_proxy = True
+
     response_data = {
         "identity": {
             "address": address,
@@ -996,6 +1016,10 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
             "holders": goplus.get("holder_count", "Data Not Available"),
             "contractBalance": "Data Not Available",
             "ownerAddress": goplus.get("owner_address", "Data Not Available"),
+            "verified": is_verified,
+            "compiler": etherscan.get("compiler", "N/A"),
+            "is_proxy": is_proxy,
+            "deployer": etherscan.get("constructorArguments", "Data Not Available"),
             "isMintable": goplus.get("is_mintable") == "1",
             "isFreezable": goplus.get("is_blacklisted") == "1",
             "isBlacklist": goplus.get("is_blacklisted") == "1",
@@ -1033,109 +1057,71 @@ Use ALL of this evidence to form a comprehensive forensic assessment."""
         },
         "sourceCode": source_code,
         "abi": abi,
-        "slither": _simulate_slither_analysis(source_code),
+        "static_checks": combined_static_checks,
+        "slither": combined_static_checks,  # legacy response key alias
+        "bytecode_analysis": {k: v for k, v in bytecode_info.items() if k != "findings"},
+        "sourcify": sourcify_info,
+        "proxy_slots": {k: v for k, v in proxy_info.items() if k != "runtime_bytecode"},
+        "analysis_layers": {
+            "L0_sourcify": sourcify_info.get("verified", False),
+            "L3_bytecode_disassembly": bytecode_info.get("executed", False),
+            "L5_goplus": bool(goplus),
+            "L6_eip1967_proxy": proxy_info.get("executed", False),
+        },
         "evidence_context": ai_prompt,
+        "signals": [(s, "🔹", "A") for s in signals],
         "graph_nodes": graph_nodes,
         "graph_edges": graph_edges,
         "defi_interactions": defi_interactions
     }
 
     # ── Server-Side Hash & Report Metadata (tamper-proof) ──
-    report_meta = {
-        "report_id": f"AXON-C-{int(time.time())}-{address[:10]}",
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "generated_timestamp": time.time(),
-        "scan_depth": depth,
-        "entity_address": address.lower(),
-        "entity_type": "contract",
-        "engine_version": "3.0",
-    }
-    hash_payload = json.dumps(response_data, sort_keys=True, default=str)
-    report_meta["sha256_hash"] = hashlib.sha256(hash_payload.encode()).hexdigest()
-    report_meta["hash_algorithm"] = "SHA-256"
-    report_meta["hash_scope"] = "Full response_data payload (sorted keys, pre-metadata)"
-    response_data["report_metadata"] = report_meta
-    
-    # --- Save to InvestigationLog ---
-    try:
-        log_entry = InvestigationLog(
-            entity_address=address.lower(),
+    scan_ts = time.time()
+    report_meta = attach_report_metadata(
+        response_data,
+        prefix="AXON-C",
+        address=address.lower(),
+        scan_timestamp=scan_ts,
+        node_sources=["Etherscan v2", "GoPlus Security", "Forta Network"],
+    )
+
+    # --- Save to InvestigationLog & Candidate queue (no unreviewed MaliciousWallet auto-promotion) ---
+    def _persist_sync():
+        triggered = [{"reason": s, "icon": "🔹", "layer": "A"} for s in signals]
+        persist_scan_artifacts(
+            db,
+            address=address.lower(),
             entity_type="contract",
             chain="ETH",
-            scan_timestamp=time.time(),
-            risk_score=final_score,
-            entity_class=protocol_class["category"],
-            triggered_signals=[{"reason": s, "icon": "🔹", "layer": "A"} for s in signals],
             scan_depth=depth,
+            risk_score=round(final_score),
+            entity_class=protocol_class["category"],
+            triggered_signals=triggered,
+            response_data=response_data,
+            report_metadata=report_meta,
+            scan_timestamp=scan_ts,
             case_id=case_id,
-            raw_data=response_data
         )
-        db.add(log_entry)
-        
-        # Save independent verifiable report immutably
-        report_entry = VerificationReport(
-            report_id=report_meta["report_id"],
-            report_hash=report_meta["sha256_hash"],
-            entity_address=address.lower(),
-            entity_type="contract",
-            risk_score=final_score,
-            scan_timestamp=time.time(),
-            scan_depth=depth
-        )
-        db.add(report_entry)
-        
-        # Auto-update Threat DB Candidate queue for HIGH/CRITICAL findings
         if final_score >= 60:
-            candidate = CandidateEntity(
-                address=address.lower(),
-                label=protocol_class["name"] if protocol_class["matched"] else name,
-                category=protocol_class["category"],
-                source="Axon Bulk Scanner Auto-Detection",
-                confidence=final_score,
-                chain="ETH",
-                status="pending"
-            )
-            # Avoid inserting duplicates
-            def _check_candidate():
-                return db.query(CandidateEntity).filter_by(address=address.lower()).first()
-            existing = await run_sync(_check_candidate)
+            existing = db.query(CandidateEntity).filter_by(address=address.lower()).first()
             if not existing:
-                db.add(candidate)
+                db.add(CandidateEntity(
+                    address=address.lower(),
+                    label=protocol_class["name"] if protocol_class["matched"] else name,
+                    category=protocol_class["category"],
+                    source="Axon Contract Engine Candidate",
+                    confidence=round(final_score),
+                    chain="ETH",
+                    status="pending",
+                    discovered_at=scan_ts,
+                    auto_detected=True,
+                ))
+                db.commit()
 
-        # ── Auto-Learn: Promote CRITICAL contract findings to MaliciousWallet DB ──
-        if final_score >= 80:
-            try:
-                def _check_and_add_threat():
-                    existing_threat = db.query(MaliciousWallet).filter_by(address=address.lower()).first()
-                    if not existing_threat:
-                        new_threat = MaliciousWallet(
-                            address=address.lower(),
-                            label=f"Auto-Detected Contract: {protocol_class['name'] if protocol_class['matched'] else name}",
-                            category="Malicious Contract",
-                            chain="ETH",
-                            amount_usd="Data Not Available",
-                            threat_level="CRITICAL" if final_score >= 90 else "HIGH",
-                            sanctioned=protocol_class.get("category") == "SANCTIONED",
-                            risk_score=final_score,
-                            description=f"Auto-detected by Axon contract scanner. Protocol: {protocol_class['category']}. "
-                                       f"A1={axis['A1']}, A2={axis['A2']}, A3={axis['A3']}, A4={axis['A4']}, A5={axis['A5']}. "
-                                       f"Top signals: {', '.join(signals[:3])}",
-                            tags=["auto-detected", "contract", protocol_class.get("category", "unknown").lower()],
-                            source="axon-auto-detect",
-                            confidence=final_score,
-                        )
-                        db.add(new_threat)
-                        return True
-                    return False
-                added = await run_sync(_check_and_add_threat)
-                if added:
-                    print(f"[CONTRACT] AUTO-LEARNED: {address} added to MaliciousWallet DB (score={final_score}, proto={protocol_class['category']})")
-            except Exception as e:
-                print(f"[CONTRACT] Auto-learn error: {e}")
-                
-        await run_sync(db.commit)
-    except Exception as e:
-        print(f"[SCAN] Error saving to investigation_log: {e}")
+    try:
+        await run_sync(_persist_sync)
+    except Exception as exc:
+        logger.error("Error saving contract scan to DB: %s", exc)
         await run_sync(db.rollback)
 
     return response_data
@@ -1213,11 +1199,10 @@ def _build_fallback(axis: dict, label: str, name: str, signals: list,
         }
 
 
-def _simulate_slither_analysis(source_code: str) -> list:
+def regex_pattern_checks(source_code: str) -> list:
     """
-    Simulate a Slither static analysis run by checking for known dangerous patterns 
-    in the raw Solidity source code.
-    Returns a list of vulnerability objects.
+    Lightweight regex/keyword pattern scan on verified Solidity source code.
+    Note: This is NOT Slither AST/IR analysis; findings are marked as heuristic pattern matches.
     """
     vulnerabilities = []
     if not source_code:

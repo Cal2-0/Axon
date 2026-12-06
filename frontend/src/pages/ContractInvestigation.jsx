@@ -1,10 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
-import SmartAddressInput, { isValidAddress } from '../components/SmartAddressInput';
+import SmartAddressInput from '../components/SmartAddressInput';
+import { isValidAddress } from '../utils/addressValidation';
 import ContractForensicReport from '../components/ContractForensicReport';
 import GraphView from '../components/GraphView';
 import { downloadContractPDF } from '../utils/pdfExport';
-import { API_BASE } from '../api/axon';
+import { scanContract, API_BASE } from '../api/axon';
 // ─── HELPERS ───────────────────────────────────────────────────────────────
 function CopyButton({ text }) {
   const [copied, setCopied] = useState(false);
@@ -94,21 +95,10 @@ export default function ContractInvestigation({ caseId }) {
   const [deepDiveResult, setDeepDiveResult] = useState(null);
   const location = useLocation();
 
-  useEffect(() => {
-    const searchParams = new URLSearchParams(location.search);
-    const initialAddress = searchParams.get('address');
-    if (initialAddress) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAddress(initialAddress);
-      runAnalysis(initialAddress);
-    }
-  }, [location.search]);
-
-  async function runAnalysis(targetAddress) {
+  const runAnalysis = useCallback(async (targetAddress) => {
     if (!targetAddress.trim()) return;
     setLoading(true); setResult(null); setDeepDiveResult(null);
     try {
-      const { scanContract } = await import('../api/axon');
       const data = await scanContract(targetAddress, caseId);
       setResult(data);
       
@@ -130,7 +120,17 @@ export default function ContractInvestigation({ caseId }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [caseId]);
+
+  useEffect(() => {
+    const searchParams = new URLSearchParams(location.search);
+    const initialAddress = searchParams.get('address');
+    if (initialAddress) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAddress(initialAddress);
+      runAnalysis(initialAddress);
+    }
+  }, [location.search, runAnalysis]);
 
   const handleAnalyze = async (e) => {
     e.preventDefault();
@@ -143,7 +143,6 @@ export default function ContractInvestigation({ caseId }) {
     setIsDeepDiving(true);
     setDeepDiveError(null);
     try {
-      const { scanContract } = await import('../api/axon');
       // Full re-scan at depth='deep' — runs 3-AI pipeline, produces updated score
       const deepResult = await scanContract(result.identity.address, caseId, 'deep');
       setDeepDiveResult(deepResult);
@@ -187,7 +186,7 @@ export default function ContractInvestigation({ caseId }) {
         </div>
         <h1 className="text-4xl font-extrabold text-white tracking-tight">Contract Investigation</h1>
         <p className="text-axon-text-muted mt-1 text-base max-w-2xl">
-          Enter a contract address once. AXON fetches source code, ABI, metadata, then runs Slither static analysis, Mythril symbolic execution, and GoPlus token security checks.
+          Enter a contract address once. AXON fetches source code, ABI, metadata, then runs Sourcify L0 lookup, EVM bytecode L3/L6 checks, static pattern rules, and GoPlus token security checks.
         </p>
       </div>
 
@@ -213,7 +212,7 @@ export default function ContractInvestigation({ caseId }) {
 
         {/* Module Pills */}
         <div className="flex flex-wrap gap-2 mt-3 pt-3 border-t border-axon-border/30">
-          {['Contract Info', 'Source Code', 'ABI', 'Slither Analysis', 'Mythril Analysis', 'GoPlus Engine'].map(m => (
+          {['Contract Info', 'Sourcify L0 & Source', 'EVM Bytecode L3', 'Proxy Slots L6', 'Static Pattern Engine', 'GoPlus Engine'].map(m => (
             <span key={m} className="px-2.5 py-1 text-[11px] font-mono bg-axon-card border border-axon-border text-axon-text-dim rounded-full">{m}</span>
           ))}
         </div>
@@ -223,7 +222,7 @@ export default function ContractInvestigation({ caseId }) {
       {loading && (
         <div className="glass-panel p-8 space-y-4 animate-fade-in">
           <div className="text-center text-axon-text-muted mb-6 text-sm font-mono">Running contract analysis pipeline...</div>
-          {['Fetching Source Code & ABI', 'Running Slither Static Analysis', 'Running Mythril Symbolic Execution', 'Querying GoPlus Security API', 'Generating Risk Report'].map((m, i) => (
+          {['Fetching Source Code, Sourcify & ABI', 'Running Bytecode Selector & Opcode Checks (L3)', 'Checking EIP-1967 Proxy & Pattern Rules', 'Querying GoPlus Security API', 'Generating Risk Report'].map((m, i) => (
             <div key={m} className="flex items-center gap-4">
               <div className="w-52 text-xs font-mono text-axon-text-dim truncate">{m}</div>
               <div className="flex-1 h-1.5 bg-axon-card rounded-full overflow-hidden">
@@ -531,10 +530,10 @@ export default function ContractInvestigation({ caseId }) {
           </CollapsibleSection>
 
           {/* 5. Static Vulnerability Analysis */}
-          <CollapsibleSection color="red" icon="🔬" title="Static Vulnerability Analysis" badge="SLITHER ENGINE" defaultOpen={false}>
-            {result.slither && result.slither.length > 0 ? (
+          <CollapsibleSection color="red" icon="🔬" title="Static Pattern & Bytecode Findings" badge="HEURISTIC + L3" defaultOpen={false}>
+            {(result.static_checks || result.slither || []).length > 0 ? (
               <div className="grid md:grid-cols-2 gap-4">
-                {result.slither.map((vuln, i) => (
+                {(result.static_checks || result.slither).map((vuln, i) => (
                   <div key={i} className="bg-axon-bg rounded-lg border border-axon-border p-4 flex flex-col gap-2">
                     <div className="flex justify-between items-start">
                       <div className="font-bold text-white text-sm">{vuln.name}</div>
@@ -673,7 +672,7 @@ export default function ContractInvestigation({ caseId }) {
           <div className="text-6xl mb-4">📋</div>
           <h3 className="text-xl font-bold text-white mb-2">Scan a Smart Contract</h3>
           <p className="text-axon-text-muted max-w-md text-sm">
-            Enter any Ethereum contract address above to run all intelligence modules using real data. AXON runs Slither, Mythril, and GoPlus checks.
+            Enter any Ethereum contract address above to run all intelligence modules using real data. AXON runs bytecode disassembler checks, Sourcify, static pattern heuristics, and GoPlus checks.
           </p>
         </div>
       )}

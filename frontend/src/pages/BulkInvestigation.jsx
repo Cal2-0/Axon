@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { bulkScan, API_BASE } from '../api/axon';
+import { bulkScan, analyzeAddressFormat, API_BASE } from '../api/axon';
 import { useNavigate } from 'react-router-dom';
 import { downloadBulkPDF } from '../utils/pdfExport';
 import * as d3 from 'd3';
@@ -184,7 +184,6 @@ export default function BulkInvestigation({ caseId }) {
       setReport(result);
       
       if (result.errors && result.errors.length > 0) {
-        const { analyzeAddressFormat } = await import('../api/axon');
         const names = {};
         for (const err of result.errors) {
           try {

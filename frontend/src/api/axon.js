@@ -1,232 +1,288 @@
-// src/api/axon.js - API client for Axon Backend
-export const API_BASE = import.meta.env.VITE_API_URL || 'https://axon-backend-rf6y.onrender.com';
+// src/api/axon.js — Unified, timeout-aware API client for Axon Backend
+export const API_BASE =
+  import.meta.env.VITE_API_URL ||
+  import.meta.env.VITE_API_BASE_URL ||
+  'https://axon-backend-rf6y.onrender.com';
 
-export const scanContract = async (address, caseId = null, depth = 'quick') => {
-  const response = await fetch(`${API_BASE}/scan/contract`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ address, depth, case_id: caseId })
-  });
-  if (!response.ok) throw new Error('Failed to scan contract');
-  return response.json();
-};
+const DEFAULT_TIMEOUT_MS = 30000;
+const SCAN_TIMEOUT_MS = 120000;
 
-export const getAnalysisTask = async (taskId) => {
-  const response = await fetch(`${API_BASE}/scan/analysis/${taskId}`);
-  if (!response.ok) throw new Error('Failed to fetch analysis task status');
-  return response.json();
-};
+function getAuthHeaders() {
+  const envKey = import.meta.env.VITE_AXON_API_KEY;
+  const storedKey = typeof window !== 'undefined' ? window.localStorage.getItem('axon_api_key') : null;
+  const jwtToken = typeof window !== 'undefined' ? window.localStorage.getItem('axon_jwt_token') : null;
+  const headers = {};
+  const apiKey = envKey || storedKey;
+  if (apiKey) headers['X-API-Key'] = apiKey;
+  if (jwtToken) headers['Authorization'] = `Bearer ${jwtToken}`;
+  return headers;
+}
 
-export const checkApiHealth = async () => {
-  const response = await fetch(`${API_BASE}/health/apis`);
-  if (!response.ok) throw new Error('Failed to check API health');
-  return response.json();
-};
+async function request(path, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-export const scanWallet = async (address, caseId = null, depth = 'quick') => {
-  const response = await fetch(`${API_BASE}/scan/wallet`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ address, depth, case_id: caseId })
-  });
-  if (!response.ok) throw new Error('Failed to scan wallet');
-  return response.json();
-};
+  const headers = {
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...getAuthHeaders(),
+    ...(options.headers || {}),
+  };
 
-export const scanDeepDive = async (entityType, evidenceContext) => {
-  const response = await fetch(`${API_BASE}/scan/deep-dive`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ entity_type: entityType, evidence_context: evidenceContext })
-  });
-  if (!response.ok) throw new Error('Failed to run deep dive analysis');
-  return response.json();
-};
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      signal: options.signal || controller.signal,
+    });
 
-export const getGraph = async (address, hops = 2) => {
-  const response = await fetch(`${API_BASE}/graph/${address}?hops=${hops}`);
-  if (!response.ok) throw new Error('Failed to fetch graph');
-  return response.json();
-};
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        const errJson = await response.json();
+        detail = errJson?.detail || errJson?.message || detail;
+      } catch {
+        // Non-JSON error body
+      }
+      throw new Error(detail);
+    }
 
-export const getCrossChainHoldings = async (address) => {
-  const response = await fetch(`${API_BASE}/scan/wallet/${address}/cross-chain-holdings`);
-  if (!response.ok) throw new Error('Failed to fetch cross-chain holdings');
-  return response.json();
-};
+    return response.json();
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, { cause: err });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-export const resolveChain = async (address) => {
-  const response = await fetch(`${API_BASE}/scan/chain-resolution/${address}`);
-  if (!response.ok) throw new Error('Failed to resolve chain');
-  return response.json();
-};
+export const checkApiHealth = () => request('/health/apis', {}, 15000);
 
-/** Deterministic address format analysis — regex + checksum, no LLM. */
-export const analyzeAddressFormat = async (address) => {
-  const response = await fetch(`${API_BASE}/scan/chain-resolution/${address}`);
-  if (!response.ok) throw new Error('Failed to analyze address format');
-  return response.json();
-};
+export const scanContract = (address, caseId = null, depth = 'quick', chainId = '1') =>
+  request(
+    '/scan/contract',
+    {
+      method: 'POST',
+      body: JSON.stringify({ address, depth, case_id: caseId, chain_id: chainId }),
+    },
+    SCAN_TIMEOUT_MS
+  );
 
-/** @deprecated Use analyzeAddressFormat */
-export const resolveChainAI = analyzeAddressFormat;
+export const scanWallet = (address, caseId = null, depth = 'quick') =>
+  request(
+    '/scan/wallet',
+    {
+      method: 'POST',
+      body: JSON.stringify({ address, depth, case_id: caseId }),
+    },
+    SCAN_TIMEOUT_MS
+  );
 
-export const getIntelWallets = async (query = '', page = 1, limit = 50, category = '', threat = '') => {
+export const scanDeepDive = (entityType, evidenceContext) =>
+  request(
+    '/scan/deep-dive',
+    {
+      method: 'POST',
+      body: JSON.stringify({ entity_type: entityType, evidence_context: evidenceContext }),
+    },
+    SCAN_TIMEOUT_MS
+  );
+
+export const getGraph = (address, hops = 2) =>
+  request(`/graph/${encodeURIComponent(address)}?hops=${hops}`);
+
+export const getCrossChainHoldings = (address) =>
+  request(`/scan/wallet/${encodeURIComponent(address)}/cross-chain-holdings`, {}, 45000);
+
+export const analyzeAddressFormat = (address) =>
+  request(`/scan/chain-resolution/${encodeURIComponent(address)}`);
+
+export const resolveChain = analyzeAddressFormat;
+
+export const getIntelWallets = (query = '', page = 1, limit = 50, category = '', threat = '') => {
   const params = new URLSearchParams({ q: query, page, limit, category, threat });
-  const response = await fetch(`${API_BASE}/intel/wallets?${params}`);
-  if (!response.ok) throw new Error('Failed to fetch intel wallets');
-  return response.json();
+  return request(`/intel/wallets?${params}`);
 };
 
-export const getIntelExchanges = async (query = '') => {
-  const response = await fetch(`${API_BASE}/intel/exchanges?q=${query}`);
-  if (!response.ok) throw new Error('Failed to fetch exchanges');
-  return response.json();
+export const getIntelExchanges = (query = '') => {
+  const params = new URLSearchParams({ q: query });
+  return request(`/intel/exchanges?${params}`);
 };
 
-export const getIntelMixers = async (query = '') => {
-  const response = await fetch(`${API_BASE}/intel/mixers?q=${query}`);
-  if (!response.ok) throw new Error('Failed to fetch mixers');
-  return response.json();
+export const getIntelMixers = (query = '') => {
+  const params = new URLSearchParams({ q: query });
+  return request(`/intel/mixers?${params}`);
 };
 
-export const getIntelThreats = async (query = '') => {
-  const response = await fetch(`${API_BASE}/intel/threats?q=${query}`);
-  if (!response.ok) throw new Error('Failed to fetch threat actors');
-  return response.json();
+export const getIntelThreats = (query = '') => {
+  const params = new URLSearchParams({ q: query });
+  return request(`/intel/threats?${params}`);
 };
 
-export const getIntelBridges = async (query = '') => {
-  const response = await fetch(`${API_BASE}/intel/bridges?q=${query}`);
-  if (!response.ok) throw new Error('Failed to fetch bridges');
-  return response.json();
+export const getIntelBridges = (query = '') => {
+  const params = new URLSearchParams({ q: query });
+  return request(`/intel/bridges?${params}`);
 };
 
-export const getIntelStats = async () => {
-  const response = await fetch(`${API_BASE}/intel/stats`);
-  if (!response.ok) throw new Error('Failed to fetch stats');
-  return response.json();
-};
+export const getIntelStats = () => request('/intel/stats');
 
-export const getAddressFormats = async (query = '', family = '', supported = '') => {
+export const getAddressFormats = (query = '', family = '', supported = '') => {
   const params = new URLSearchParams();
   if (query) params.set('q', query);
   if (family) params.set('family', family);
   if (supported) params.set('supported', supported);
-  const response = await fetch(`${API_BASE}/address-formats/?${params}`);
-  if (!response.ok) throw new Error('Failed to fetch address formats');
-  return response.json();
+  return request(`/address-formats/?${params}`);
 };
 
-export const bulkScan = async (addresses, caseId = null) => {
-  const response = await fetch(`${API_BASE}/scan/bulk`, {
+export const bulkScan = (addresses, caseId = null) =>
+  request(
+    '/scan/bulk',
+    {
+      method: 'POST',
+      body: JSON.stringify({ addresses, case_id: caseId }),
+    },
+    SCAN_TIMEOUT_MS
+  );
+
+export const createCase = (title, description = '', priority = 'P2', category = 'General', assignedTo = '', tags = []) =>
+  request('/cases/', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ addresses, case_id: caseId })
+    body: JSON.stringify({ title, description, priority, category, assigned_to: assignedTo, tags }),
   });
-  if (!response.ok) throw new Error('Failed to run bulk scan');
-  return response.json();
-};
 
-export const createCase = async (title, description = '', priority = 'P2', category = 'General', assignedTo = '', tags = []) => {
-  const response = await fetch(`${API_BASE}/cases/`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, description, priority, category, assigned_to: assignedTo, tags })
-  });
-  if (!response.ok) throw new Error('Failed to create case');
-  return response.json();
-};
+export const listCases = () => request('/cases/');
 
-export const listCases = async () => {
-  const response = await fetch(`${API_BASE}/cases/`);
-  if (!response.ok) throw new Error('Failed to list cases');
-  return response.json();
-};
+export const getCase = (caseId) => request(`/cases/${caseId}`);
 
-
-export const getCase = async (caseId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}`);
-  if (!response.ok) throw new Error("Failed to fetch case");
-  return response.json();
-};
-
-export const updateCase = async (caseId, data) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}`, {
+export const updateCase = (caseId, data) =>
+  request(`/cases/${caseId}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data)
+    body: JSON.stringify(data),
   });
-  if (!response.ok) throw new Error("Failed to update case");
-  return response.json();
-};
 
-export const deleteCase = async (caseId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}`, {
-    method: 'DELETE'
-  });
-  if (!response.ok) throw new Error("Failed to delete case");
-  return response.json();
-};
+export const deleteCase = (caseId) =>
+  request(`/cases/${caseId}`, { method: 'DELETE' });
 
-export const addCaseNote = async (caseId, content) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/notes`, {
+export const addCaseNote = (caseId, content) =>
+  request(`/cases/${caseId}/notes`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content })
+    body: JSON.stringify({ content }),
   });
-  if (!response.ok) throw new Error("Failed to add case note");
-  return response.json();
-};
 
-export const linkCaseEntity = async (caseId, investigationLogId, notes = "") => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/entities`, {
+export const linkCaseEntity = (caseId, investigationLogId, notes = '') =>
+  request(`/cases/${caseId}/entities`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ investigation_log_id: investigationLogId, notes })
+    body: JSON.stringify({ investigation_log_id: investigationLogId, notes }),
   });
-  if (!response.ok) throw new Error("Failed to link case entity");
-  return response.json();
-};
 
-export const removeCaseEntity = async (caseId, logId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/entities/${logId}`, {
-    method: 'DELETE'
-  });
-  if (!response.ok) throw new Error("Failed to remove case entity");
-  return response.json();
-};
+export const removeCaseEntity = (caseId, logId) =>
+  request(`/cases/${caseId}/entities/${logId}`, { method: 'DELETE' });
 
-export const getCaseTimeline = async (caseId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/timeline`);
-  if (!response.ok) throw new Error("Failed to fetch case timeline");
-  return response.json();
-};
+export const getCaseTimeline = (caseId) => request(`/cases/${caseId}/timeline`);
 
-// ─── LOGS ────────────────────────────────────────────────────────────────────
-
-export const searchLogs = async (query = "", page = 1, perPage = 25, entityType = "", riskLevel = "") => {
+export const searchLogs = (query = '', page = 1, perPage = 25, entityType = '', riskLevel = '') => {
   const params = new URLSearchParams({ q: query, page, per_page: perPage });
-  if (entityType) params.set("entity_type", entityType);
-  if (riskLevel) params.set("risk_level", riskLevel);
-  const response = await fetch(`${API_BASE}/logs/search?${params}`);
-  if (!response.ok) throw new Error("Failed to search logs");
-  return response.json();
+  if (entityType) params.set('entity_type', entityType);
+  if (riskLevel) params.set('risk_level', riskLevel);
+  return request(`/logs/search?${params}`);
 };
 
-// ─── CASE LOGS + MASTER REPORT ───────────────────────────────────────────────
+export const getCaseLogs = (caseId) => request(`/cases/${caseId}/logs`);
 
-export const getCaseLogs = async (caseId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/logs`);
-  if (!response.ok) throw new Error("Failed to fetch case logs");
-  return response.json();
-};
+export const generateMasterReport = (caseId) =>
+  request(`/cases/${caseId}/master-report`, { method: 'POST' }, SCAN_TIMEOUT_MS);
 
-export const generateMasterReport = async (caseId) => {
-  const response = await fetch(`${API_BASE}/cases/${caseId}/master-report`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+export const verifyReportById = (reportId) =>
+  request(`/verify/${encodeURIComponent(reportId)}`);
+
+export const verifyReportPayload = (reportId, payload = null, submittedHash = null) =>
+  request('/verify/check', {
+    method: 'POST',
+    body: JSON.stringify({ report_id: reportId, payload, submitted_hash: submittedHash }),
   });
-  if (!response.ok) throw new Error("Failed to generate master report");
-  return response.json();
+
+export const startScanJob = (address, kind = 'wallet', depth = 'quick', caseId = null, chainId = '1') =>
+  request('/scan/jobs', {
+    method: 'POST',
+    body: JSON.stringify({ address, kind, depth, case_id: caseId, chain_id: chainId }),
+  });
+
+export const cancelScanJob = (jobId) =>
+  request(`/scan/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+
+export const runTaintTrace = (address, model = 'fifo', maxHops = 3, chain = 'ETH') =>
+  request(
+    '/scan/trace/taint',
+    {
+      method: 'POST',
+      body: JSON.stringify({ address, model, max_hops: maxHops, chain }),
+    },
+    SCAN_TIMEOUT_MS
+  );
+
+export const runFullTaintTrace = (address, model = 'fifo', maxHops = 3, chain = 'ETH') =>
+  request(
+    '/scan/trace/full',
+    {
+      method: 'POST',
+      body: JSON.stringify({ address, model, max_hops: maxHops, chain }),
+    },
+    SCAN_TIMEOUT_MS
+  );
+
+export const getWalletApprovals = (address, chain = 'ETH') =>
+  request(`/scan/approvals/${encodeURIComponent(address)}?chain=${encodeURIComponent(chain)}`, {}, SCAN_TIMEOUT_MS);
+
+export const timestampReport = (reportId) =>
+  request(`/verify/${encodeURIComponent(reportId)}/timestamp`, { method: 'POST' });
+
+export const listWatchlists = () => request('/watchlists');
+export const createWatchlist = (payload) =>
+  request('/watchlists', { method: 'POST', body: JSON.stringify(payload) });
+export const deleteWatchlist = (ruleId) =>
+  request(`/watchlists/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+export const evaluateWatchlist = (ruleId) =>
+  request(`/watchlists/${encodeURIComponent(ruleId)}/evaluate`, { method: 'POST' }, SCAN_TIMEOUT_MS);
+export const listWatchlistAlerts = () => request('/watchlists/alerts');
+export const ackWatchlistAlert = (alertId) =>
+  request(`/watchlists/alerts/${encodeURIComponent(alertId)}/ack`, { method: 'POST' });
+
+export const loginUser = (email, password) =>
+  request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+export const registerUser = (email, password, name = '') =>
+  request('/auth/register', { method: 'POST', body: JSON.stringify({ email, password, name }) });
+export const getMe = () => request('/auth/me');
+
+export const exportCaseStix = (caseId) => request(`/cases/${caseId}/export/stix`);
+export const saveCaseGraph = (caseId, name, stateJson) =>
+  request(`/cases/${caseId}/graphs`, {
+    method: 'POST',
+    body: JSON.stringify({ name, state_json: stateJson }),
+  });
+
+export const syncOfacFeed = () => request('/intel/sync/ofac', { method: 'POST' }, SCAN_TIMEOUT_MS);
+
+export const streamScanJobEvents = (jobId, { onEvent, onComplete, onError }) => {
+  const es = new EventSource(`${API_BASE}/scan/jobs/${encodeURIComponent(jobId)}/events`);
+  es.onmessage = (evt) => {
+    try {
+      const data = JSON.parse(evt.data);
+      if (onEvent) onEvent(data);
+      if (data.step === 'complete' && data.result) {
+        es.close();
+        if (onComplete) onComplete(data.result);
+      } else if (data.status === 'error' || data.status === 'cancelled') {
+        es.close();
+        if (onError) onError(new Error(data.detail || 'Scan stopped'));
+      }
+    } catch (e) {
+      console.error('SSE parse error:', e);
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    if (onError) onError(new Error('Live telemetry stream disconnected'));
+  };
+  return () => es.close();
 };

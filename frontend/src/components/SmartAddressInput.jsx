@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { REAL_PROFILES } from '../data/realProfiles';
+import { isValidAddress } from '../utils/addressValidation';
 
 // ─── KNOWN ADDRESS DATABASE (Real Test Bank) ──────────────────────────────────────────
-// Build KNOWN_ADDRESSES from REAL_PROFILES
 const KNOWN_ADDRESSES = {};
 REAL_PROFILES.forEach(profile => {
   KNOWN_ADDRESSES[profile.address.toLowerCase()] = {
@@ -13,81 +13,41 @@ REAL_PROFILES.forEach(profile => {
   };
 });
 
-// Multi-chain address checksum validation
-export function isValidAddress(addr) {
-  if (/^0x[0-9a-fA-F]{40}$/.test(addr)) return true; // EVM
-  if (/^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,59}$/i.test(addr)) return true; // BTC
-  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(addr)) return true; // TRON
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr) && !addr.startsWith('0x') && !addr.startsWith('bc1')) return true; // SOL
-  return false;
-}
-
-function isPartialAddress(addr) {
-  return addr.length > 0;
-}
-
 // ─── SMART ADDRESS INPUT ─────────────────────────────────────────────────────
-export default function SmartAddressInput({ value, onChange, onSubmit, loading, placeholder = '0x... (ETH, BTC, SOL, TRX)' }) {
+export default function SmartAddressInput({ value, onChange, loading, placeholder = '0x... (ETH, BTC, SOL, TRX)' }) {
   const [focused, setFocused] = useState(false);
-  const [validation, setValidation] = useState(null); // null | 'typing' | 'invalid' | 'valid' | 'known'
-  const [knownInfo, setKnownInfo] = useState(null);
-
-  const getNetworkBadge = () => {
-    if (!value) return null;
-    if (/^0x[0-9a-fA-F]{40}$/.test(value)) return { name: 'EVM', color: 'bg-blue-500/20 text-blue-400' };
-    if (/^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,59}$/i.test(value)) return { name: 'BTC', color: 'bg-orange-500/20 text-orange-400' };
-    if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(value)) return { name: 'TRON', color: 'bg-red-500/20 text-red-400' };
-    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value) && !value.startsWith('0x') && !value.startsWith('bc1')) return { name: 'SOL', color: 'bg-purple-500/20 text-purple-400' };
-    return { name: 'UNKNOWN', color: 'bg-gray-500/20 text-gray-400' };
-  };
-  const [showDropdown, setShowDropdown] = useState(false);
-  const [suggestions, setSuggestions] = useState([]);
+  const [dropdownDismissed, setDropdownDismissed] = useState(false);
   const inputRef = useRef(null);
   const dropdownRef = useRef(null);
 
-  // Validate as user types
-  useEffect(() => {
-    const addr = value.trim();
+  const { validation, knownInfo, suggestions } = useMemo(() => {
+    const addr = (value || '').trim();
     if (!addr) {
-      setValidation(null);
-      setKnownInfo(null);
-      setShowDropdown(false);
-      setSuggestions([]);
-      return;
+      return { validation: null, knownInfo: null, suggestions: [] };
     }
-
-    // Check for known address matches (autocomplete)
     const lower = addr.toLowerCase();
-    const matches = Object.entries(KNOWN_ADDRESSES).filter(([key, info]) =>
-      key.startsWith(lower) || info.label.toLowerCase().includes(lower)
-    ).slice(0, 5);
-    setSuggestions(matches);
-    setShowDropdown(matches.length > 0 && focused && addr.length >= 3);
+    const matches = Object.entries(KNOWN_ADDRESSES)
+      .filter(([key, info]) => key.startsWith(lower) || info.label.toLowerCase().includes(lower))
+      .slice(0, 5);
 
     if (isValidAddress(addr)) {
-      const known = KNOWN_ADDRESSES[addr.toLowerCase()];
-      if (known) {
-        setValidation('known');
-        setKnownInfo(known);
-      } else {
-        setValidation('valid');
-        setKnownInfo(null);
-      }
-    } else if (isPartialAddress(addr)) {
-      setValidation('typing');
-      setKnownInfo(null);
-    } else {
-      setValidation('invalid');
-      setKnownInfo(null);
+      const known = KNOWN_ADDRESSES[lower];
+      return known
+        ? { validation: 'known', knownInfo: known, suggestions: matches }
+        : { validation: 'valid', knownInfo: null, suggestions: matches };
     }
-  }, [value, focused]);
+    return { validation: 'typing', knownInfo: null, suggestions: matches };
+  }, [value]);
+
+  const showDropdown = !dropdownDismissed && suggestions.length > 0 && focused && (value || '').trim().length >= 3;
+  const setShowDropdown = (open) => setDropdownDismissed(!open);
 
   // Close dropdown on outside click
   useEffect(() => {
     const handler = (e) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target) &&
           inputRef.current && !inputRef.current.contains(e.target)) {
-        setShowDropdown(false);
+        setDropdownDismissed(true);
       }
     };
     document.addEventListener('mousedown', handler);

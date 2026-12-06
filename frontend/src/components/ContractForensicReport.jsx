@@ -1,22 +1,35 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { API_BASE } from '../api/axon';
 
 // ─── CONTRACT FORENSIC INTELLIGENCE REPORT ──────────────────────────────────
 // National forensic digital lab standard — smart contract security audit format
 export default function ContractForensicReport({ result, onClose }) {
   const reportRef = useRef(null);
+  const [fallbackTime] = useState(() => Date.now());
+  const caseId = useMemo(() => {
+    if (!result) return '';
+    return (
+      result.report_metadata?.report_id ||
+      `AXN-SC-${fallbackTime.toString(36).toUpperCase().slice(0, 6)}-${(result.identity?.address || '').slice(2, 8).toUpperCase()}`
+    );
+  }, [result, fallbackTime]);
+
+  const reportDate = useMemo(
+    () => new Date(result?.report_metadata?.generated_timestamp ? result.report_metadata.generated_timestamp * 1000 : fallbackTime),
+    [result, fallbackTime]
+  );
+
   if (!result) return null;
 
-  const caseId = result.report_metadata?.report_id || `AXN-SC-${Date.now().toString(36).toUpperCase().slice(0, 6)}-${result.identity.address.slice(2, 8).toUpperCase()}`;
-  const reportDate = new Date();
   const dateStr = reportDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const timeStr = reportDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const riskColor = result.risk.score >= 80 ? '#ef4444' : result.risk.score >= 60 ? '#f97316' : result.risk.score >= 40 ? '#eab308' : '#22c55e';
-  const totalSlither = result.slither?.length || 0;
-  const totalMythril = result.mythril?.length || 0;
-  const totalFindings = totalSlither + totalMythril;
-  const criticalFindings = (result.slither || []).filter(f => f.severity === 'High').length + (result.mythril || []).filter(f => f.severity === 'High').length;
-  const mediumFindings = (result.slither || []).filter(f => f.severity === 'Medium').length + (result.mythril || []).filter(f => f.severity === 'Medium').length;
+  const staticFindings = result.static_checks || result.slither || [];
+  const totalStatic = staticFindings.length;
+  const totalPrivilege = result.mythril?.length || 0;
+  const totalFindings = totalStatic + totalPrivilege;
+  const criticalFindings = staticFindings.filter(f => f.severity === 'High').length + (result.mythril || []).filter(f => f.severity === 'High').length;
+  const mediumFindings = staticFindings.filter(f => f.severity === 'Medium').length + (result.mythril || []).filter(f => f.severity === 'Medium').length;
   const lowFindings = totalFindings - criticalFindings - mediumFindings;
 
   const handlePrint = () => {
@@ -66,7 +79,7 @@ export default function ContractForensicReport({ result, onClose }) {
   };
 
   const handleExportJSON = () => {
-    const blob = new Blob([JSON.stringify({ caseId, generated: reportDate.toISOString(), classification: 'CONFIDENTIAL', contract: result.identity, risk: result.risk, info: result.info, slither: result.slither || [], mythril: result.mythril || [], goplus: result.goplus }, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify({ caseId, generated: reportDate.toISOString(), classification: 'CONFIDENTIAL', contract: result.identity, risk: result.risk, info: result.info, static_checks: staticFindings, control_flow_checks: result.mythril || [], goplus: result.goplus }, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `AXON-${caseId}.json`; a.click();
   };
 
@@ -125,7 +138,7 @@ export default function ContractForensicReport({ result, onClose }) {
 
             <h1 style={{ marginBottom: 6 }}>Smart Contract Security Audit Report</h1>
             <p style={{ color: '#94a3b8', fontSize: 13, maxWidth: 600, marginBottom: 20 }}>
-              Comprehensive automated security audit encompassing static analysis (Slither), symbolic execution (Mythril),
+              Comprehensive automated security audit encompassing static source pattern checks, EVM bytecode L3/L6 inspection,
               token security verification (GoPlus), source code review, ABI analysis, and risk classification of the target smart contract.
             </p>
 
@@ -151,8 +164,8 @@ export default function ContractForensicReport({ result, onClose }) {
                 ['2', 'Contract Identification', 'Deployer, compiler, verification status'],
                 ['3', 'Risk Assessment', 'Composite score & factor breakdown'],
                 ['4', 'Contract Properties', 'Token metadata & capability flags'],
-                ['5', 'Static Analysis — Slither', 'Automated vulnerability detection'],
-                ['6', 'Symbolic Execution — Mythril', 'Formal verification findings'],
+                ['5', 'Static & Bytecode Pattern Checks', 'Deterministic L3 + source heuristics'],
+                ['6', 'Privilege & Control-Flow Checks', 'Admin/rug-pull heuristic matrix'],
                 ['7', 'Token Security — GoPlus', 'Third-party security checks'],
                 ['8', 'Source Code Review', 'Annotated source & ABI summary'],
                 ['9', 'Conclusions', 'Final assessment & recommendations'],
@@ -258,11 +271,11 @@ export default function ContractForensicReport({ result, onClose }) {
             <h3>Analysis Engine Coverage</h3>
             <div className="grid3">
               <div className="cell">
-                <div className="label">Slither (Static)</div>
+                <div className="label">Static / Bytecode</div>
                 <div className="val">{result.risk.slitherCount.high}H / {result.risk.slitherCount.medium}M / {result.risk.slitherCount.low}L / {result.risk.slitherCount.info}I</div>
               </div>
               <div className="cell">
-                <div className="label">Mythril (Symbolic)</div>
+                <div className="label">Control-Flow Heuristics</div>
                 <div className="val">{result.risk?.mythrilCount?.high || 0}H / {result.risk?.mythrilCount?.medium || 0}M / {result.risk?.mythrilCount?.low || 0}L</div>
               </div>
               <div className="cell">
@@ -318,14 +331,14 @@ export default function ContractForensicReport({ result, onClose }) {
             </table>
           </div>
 
-          {/* ── 5. SLITHER ANALYSIS ── */}
+          {/* ── 5. STATIC & BYTECODE ANALYSIS ── */}
           <div className="sec">
-            <h2><span className="bar" style={{ background: '#ef4444' }}></span>5. Static Analysis — Slither</h2>
+            <h2><span className="bar" style={{ background: '#ef4444' }}></span>5. Static Pattern & Bytecode Findings</h2>
             <p style={{ marginBottom: 16 }}>
-              Slither is a static analysis framework for Solidity. It identifies vulnerabilities, code quality issues, and optimization
-              opportunities without executing the contract. Total findings: <strong style={{ color: '#fff' }}>{totalSlither}</strong>.
+              Deterministic EVM bytecode inspection and Solidity source pattern rules identify dangerous opcodes, admin traps, and quality issues
+              without claiming external compiler IR execution. Total findings: <strong style={{ color: '#fff' }}>{totalStatic}</strong>.
             </p>
-            {result.slither.map((f, i) => (
+            {staticFindings.map((f, i) => (
               <div key={f.id} className="finding" style={{
                 borderColor: f.severity === 'High' ? 'rgba(239,68,68,0.2)' : f.severity === 'Medium' ? 'rgba(249,115,22,0.15)' : 'rgba(255,255,255,0.06)',
                 background: f.severity === 'High' ? 'rgba(239,68,68,0.03)' : f.severity === 'Medium' ? 'rgba(249,115,22,0.02)' : 'rgba(255,255,255,0.02)'
@@ -347,12 +360,11 @@ export default function ContractForensicReport({ result, onClose }) {
             ))}
           </div>
 
-          {/* ── 6. MYTHRIL ANALYSIS ── */}
+          {/* ── 6. CONTROL-FLOW & PRIVILEGE CHECKS ── */}
           <div className="sec">
-            <h2><span className="bar" style={{ background: '#a78bfa' }}></span>6. Symbolic Execution — Mythril</h2>
+            <h2><span className="bar" style={{ background: '#a78bfa' }}></span>6. Privilege & Control-Flow Checks</h2>
             <p style={{ marginBottom: 16 }}>
-              Mythril uses concolic analysis and SMT solving to discover exploitable vulnerabilities. It explores all possible execution paths
-              and identifies conditions under which security violations can occur. Total findings: <strong style={{ color: '#fff' }}>{totalMythril}</strong>.
+              Deterministic privilege and selector-level heuristics scan source and ABI surfaces for external-call danger, owner traps, and unchecked transfer paths. Total findings: <strong style={{ color: '#fff' }}>{totalPrivilege}</strong>.
             </p>
             {(result.mythril || []).map((f, i) => (
               <div key={f.id} className="finding" style={{
@@ -428,7 +440,7 @@ export default function ContractForensicReport({ result, onClose }) {
               </p>
               <p style={{ lineHeight: 1.8, marginBottom: 12 }}>
                 {result.risk.score >= 80
-                  ? `CRITICAL: This contract exhibits severe security vulnerabilities and/or malicious patterns. ${criticalFindings} high-severity findings were identified across Slither and Mythril analysis. GoPlus assessment: ${result.goplus.overall}. Users should NOT interact with this contract. Immediate delisting from all platforms is recommended.`
+                  ? `CRITICAL: This contract exhibits severe security vulnerabilities and/or malicious patterns. ${criticalFindings} high-severity findings were identified across static, bytecode, and privilege heuristics. GoPlus assessment: ${result.goplus.overall}. Users should NOT interact with this contract. Immediate delisting from all platforms is recommended.`
                   : result.risk.score >= 40
                   ? `CAUTION: This contract presents moderate risk indicators. ${totalFindings} total findings were identified, of which ${criticalFindings} are high-severity. While the contract may function as intended, identified vulnerabilities and centralization concerns warrant careful evaluation before interaction.`
                   : `LOW RISK: This contract presents minimal security concerns. ${totalFindings} findings were identified, none posing immediate exploitability risk. The contract appears to be well-constructed and follows security best practices.`
@@ -469,7 +481,7 @@ export default function ContractForensicReport({ result, onClose }) {
           <div style={{ borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 20, marginTop: 8 }}>
             <p style={{ fontSize: 10, color: '#475569', lineHeight: 1.6, marginBottom: 12 }}>
               <strong style={{ color: '#64748b' }}>DISCLAIMER:</strong> This automated security audit report was generated by the AXON Blockchain Intelligence Platform.
-              Findings are based on static analysis (Slither), symbolic execution (Mythril), and third-party security APIs (GoPlus).
+              Findings are based on AXON deterministic bytecode L3/L6 checks, source pattern heuristics, and third-party security APIs (GoPlus / Sourcify).
               While comprehensive, automated tools may produce false positives or miss novel attack vectors.
               This report should supplement, not replace, a manual code audit by qualified smart contract security engineers.
               Findings should be independently verified before use in compliance decisions or legal proceedings.

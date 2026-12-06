@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { downloadWalletPDF } from '../utils/pdfExport';
 import { API_BASE } from '../api/axon';
 
@@ -6,10 +6,22 @@ import { API_BASE } from '../api/axon';
 // National forensic digital lab standard — executive briefing format
 export default function ForensicReport({ result, onClose }) {
   const reportRef = useRef(null);
+  const [fallbackTime] = useState(() => Date.now());
+  const caseId = useMemo(() => {
+    if (!result) return '';
+    return (
+      result.report_metadata?.report_id ||
+      `AXN-${fallbackTime.toString(36).toUpperCase().slice(0, 6)}-${(result.identity?.address || '').slice(2, 8).toUpperCase()}`
+    );
+  }, [result, fallbackTime]);
+
+  const reportDate = useMemo(
+    () => new Date(result?.report_metadata?.generated_timestamp ? result.report_metadata.generated_timestamp * 1000 : fallbackTime),
+    [result, fallbackTime]
+  );
+
   if (!result) return null;
 
-  const caseId = result.report_metadata?.report_id || `AXN-${Date.now().toString(36).toUpperCase().slice(0, 6)}-${result.identity.address.slice(2, 8).toUpperCase()}`;
-  const reportDate = new Date();
   const dateStr = reportDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const timeStr = reportDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const riskColor = result.risk.score >= 80 ? '#ef4444' : result.risk.score >= 60 ? '#f97316' : result.risk.score >= 40 ? '#eab308' : '#22c55e';

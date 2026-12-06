@@ -1,41 +1,49 @@
-import React, { useState, useEffect } from 'react';
-import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
-import Overview from './pages/Overview';
-import WalletInvestigation from './pages/WalletInvestigation';
-import ContractInvestigation from './pages/ContractInvestigation';
-import IntelligenceDatabases from './pages/IntelligenceDatabases';
-import AddressIntelligence from './pages/AddressIntelligence';
-import NotFound from './pages/NotFound';
-import BulkInvestigation from './pages/BulkInvestigation';
-import Cases from './pages/Cases';
-import CaseDashboard from './pages/CaseDashboard';
-import Logs from './pages/Logs';
-import DemoSamples from './pages/DemoSamples';
-import VerifyReport from './pages/VerifyReport';
-import { checkApiHealth } from './api/axon';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
+import { checkApiHealth, getIntelStats } from './api/axon';
 import ErrorBoundary from './components/ErrorBoundary';
-// ─── AXON LOGO COMPONENT (Minimal Bond-Style X) ─────────────────────────────
+
+// Route-level code splitting to keep initial bundle lean
+const Overview = lazy(() => import('./pages/Overview'));
+const WalletInvestigation = lazy(() => import('./pages/WalletInvestigation'));
+const ContractInvestigation = lazy(() => import('./pages/ContractInvestigation'));
+const IntelligenceDatabases = lazy(() => import('./pages/IntelligenceDatabases'));
+const AddressIntelligence = lazy(() => import('./pages/AddressIntelligence'));
+const NotFound = lazy(() => import('./pages/NotFound'));
+const BulkInvestigation = lazy(() => import('./pages/BulkInvestigation'));
+const Cases = lazy(() => import('./pages/Cases'));
+const CaseDashboard = lazy(() => import('./pages/CaseDashboard'));
+const Logs = lazy(() => import('./pages/Logs'));
+const DemoSamples = lazy(() => import('./pages/DemoSamples'));
+const VerifyReport = lazy(() => import('./pages/VerifyReport'));
+const Watchlists = lazy(() => import('./pages/Watchlists'));
+
+function RouteLoader() {
+  return (
+    <div className="flex items-center justify-center h-64">
+      <div className="flex items-center gap-3 text-axon-cyan font-mono text-xs tracking-widest uppercase">
+        <span className="w-4 h-4 border-2 border-axon-cyan border-t-transparent rounded-full animate-spin" />
+        Loading module...
+      </div>
+    </div>
+  );
+}
+
 function AxonLogo({ size = 36 }) {
   return (
     <div className="relative" style={{ width: size, height: size }}>
       <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full">
-        {/* Outer glow ring */}
         <circle cx="24" cy="24" r="22" stroke="url(#logoGrad)" strokeWidth="1.5" opacity="0.4" />
-        {/* Inner circle background */}
         <circle cx="24" cy="24" r="18" fill="#0a0f1a" stroke="url(#logoGrad)" strokeWidth="0.8" opacity="0.6" />
-        {/* X lettermark — bold intersecting strokes */}
         <path d="M14 12L24 24M24 24L34 36M24 24L34 12M24 24L14 36" stroke="url(#logoGrad)" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" />
-        {/* Circuit accent lines */}
         <line x1="14" y1="24" x2="10" y2="24" stroke="#22d3ee" strokeWidth="1" opacity="0.5" strokeLinecap="round" />
         <line x1="34" y1="24" x2="38" y2="24" stroke="#a78bfa" strokeWidth="1" opacity="0.5" strokeLinecap="round" />
         <line x1="24" y1="14" x2="24" y2="10" stroke="#22d3ee" strokeWidth="1" opacity="0.5" strokeLinecap="round" />
         <line x1="24" y1="34" x2="24" y2="38" stroke="#a78bfa" strokeWidth="1" opacity="0.5" strokeLinecap="round" />
-        {/* Corner dots */}
         <circle cx="14" cy="12" r="1.5" fill="#22d3ee" opacity="0.8" />
         <circle cx="34" cy="12" r="1.5" fill="#a78bfa" opacity="0.8" />
         <circle cx="14" cy="36" r="1.5" fill="#a78bfa" opacity="0.8" />
         <circle cx="34" cy="36" r="1.5" fill="#22d3ee" opacity="0.8" />
-        {/* Center node */}
         <circle cx="24" cy="24" r="2.5" fill="#22d3ee" opacity="0.9">
           <animate attributeName="opacity" values="0.9;0.4;0.9" dur="3s" repeatCount="indefinite" />
         </circle>
@@ -51,90 +59,111 @@ function AxonLogo({ size = 36 }) {
   );
 }
 
-// ─── LIVE METRICS BAR (Hardcoded Demo) ───────────────────────────────────────
-function MetricsBar() {
-  const [blockNumber, setBlockNumber] = useState(21847293);
-  const [gasPrice, setGasPrice] = useState(24.7);
-  const [ethPrice, setEthPrice] = useState(3847.52);
+function TelemetryBar({ apiHealth, intelStats }) {
+  const [clock, setClock] = useState(() => new Date().toISOString().slice(11, 19) + ' UTC');
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setBlockNumber(prev => prev + Math.floor(Math.random() * 2));
-      setGasPrice(prev => +(prev + (Math.random() - 0.5) * 2).toFixed(1));
-      setEthPrice(prev => +(prev + (Math.random() - 0.5) * 8).toFixed(2));
-    }, 5000);
-    return () => clearInterval(interval);
+    const timer = setInterval(() => {
+      setClock(new Date().toISOString().slice(11, 19) + ' UTC');
+    }, 1000);
+    return () => clearInterval(timer);
   }, []);
 
+  const healthValues = Object.values(apiHealth);
+  const onlineCount = healthValues.filter(v => v === true).length;
+  const totalApis = healthValues.length;
+  const allChecking = healthValues.every(v => v === null);
+
   const metrics = [
-    { label: 'ETH', value: `$${ethPrice.toLocaleString()}`, color: 'text-axon-cyan', icon: '◆' },
-    { label: 'GAS', value: `${gasPrice} Gwei`, color: 'text-axon-orange', icon: '⛽' },
-    { label: 'BLOCK', value: `#${blockNumber.toLocaleString()}`, color: 'text-axon-green', icon: '▣' },
-    { label: 'THREATS', value: '2,847', color: 'text-red-400', icon: '⚠' },
-    { label: 'SCANS', value: '14.2K', color: 'text-axon-purple', icon: '◎' },
-    { label: 'UPTIME', value: '99.97%', color: 'text-axon-green', icon: '●' },
+    {
+      label: 'PROVIDERS',
+      value: allChecking ? 'CHECKING...' : `${onlineCount}/${totalApis} ONLINE`,
+      color: allChecking ? 'text-axon-text-dim' : onlineCount >= 3 ? 'text-axon-green' : 'text-axon-orange',
+    },
+    {
+      label: 'FLAGGED WALLETS',
+      value: intelStats ? intelStats.malicious_wallets.toLocaleString() : '—',
+      color: 'text-red-400',
+    },
+    {
+      label: 'EXCHANGES',
+      value: intelStats ? intelStats.exchange_wallets.toLocaleString() : '—',
+      color: 'text-axon-cyan',
+    },
+    {
+      label: 'MIXERS',
+      value: intelStats ? intelStats.known_mixers.toLocaleString() : '—',
+      color: 'text-axon-purple',
+    },
+    {
+      label: 'THREAT ACTORS',
+      value: intelStats ? intelStats.threat_actors.toLocaleString() : '—',
+      color: 'text-axon-orange',
+    },
   ];
 
   return (
     <div className="h-10 bg-axon-surface/60 backdrop-blur-sm border-b border-axon-border flex items-center px-4 gap-1 overflow-x-auto shrink-0" id="metrics-bar">
-      <div className="flex items-center gap-1 mr-3">
-        <span className="w-1.5 h-1.5 rounded-full bg-axon-green animate-pulse-slow"></span>
-        <span className="text-[10px] font-mono text-axon-text-dim uppercase tracking-wider">LIVE</span>
+      <div className="flex items-center gap-1.5 mr-3">
+        <span className={`w-1.5 h-1.5 rounded-full ${onlineCount > 0 ? 'bg-axon-green animate-pulse-slow' : 'bg-axon-text-dim'}`} />
+        <span className="text-[10px] font-mono text-axon-text-dim uppercase tracking-wider">TELEMETRY</span>
       </div>
       <div className="flex items-center gap-5 flex-1">
         {metrics.map(m => (
           <div key={m.label} className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className={`text-xs ${m.color}`}>{m.icon}</span>
             <span className="text-[10px] text-axon-text-dim font-mono">{m.label}</span>
             <span className={`text-[11px] font-mono font-bold ${m.color}`}>{m.value}</span>
           </div>
         ))}
       </div>
       <div className="flex items-center gap-2 text-[10px] text-axon-text-dim font-mono shrink-0">
-        <span className="px-2 py-0.5 bg-axon-card border border-axon-border rounded text-axon-cyan">DEMO</span>
-        <span>{new Date().toLocaleTimeString()}</span>
+        <span className="px-2 py-0.5 bg-axon-card border border-axon-border rounded text-axon-cyan">v3.0</span>
+        <span>{clock}</span>
       </div>
     </div>
   );
 }
 
-// ─── MAIN APP ────────────────────────────────────────────────────────────────
 function AppLayout() {
-  const location = useLocation();
   const [apiHealth, setApiHealth] = useState({
     Etherscan: null,
     Alchemy: null,
     GoPlus: null,
     DefiLlama: null,
-    Groq: null
+    Groq: null,
   });
+  const [intelStats, setIntelStats] = useState(null);
 
   useEffect(() => {
-    const fetchHealth = async () => {
+    let active = true;
+    const fetchTelemetry = async () => {
       try {
-        const data = await checkApiHealth();
-        setApiHealth(data);
+        const [health, stats] = await Promise.allSettled([checkApiHealth(), getIntelStats()]);
+        if (!active) return;
+        if (health.status === 'fulfilled') {
+          setApiHealth(health.value);
+        } else {
+          setApiHealth({ Etherscan: false, Alchemy: false, GoPlus: false, DefiLlama: false, Groq: false });
+        }
+        if (stats.status === 'fulfilled') {
+          setIntelStats(stats.value);
+        }
       } catch (err) {
-        console.error("Failed to fetch API health:", err);
-        setApiHealth({
-          Etherscan: false,
-          Alchemy: false,
-          GoPlus: false,
-          DefiLlama: false,
-          Groq: false
-        });
+        console.error('Failed to fetch telemetry:', err);
       }
     };
-    fetchHealth();
-    const interval = setInterval(fetchHealth, 30000); // Check every 30 seconds
-    return () => clearInterval(interval);
+    fetchTelemetry();
+    const interval = setInterval(fetchTelemetry, 30000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   return (
     <div className="flex h-screen overflow-hidden animate-fade-in">
       {/* Sidebar */}
       <aside className="w-64 bg-axon-surface border-r border-axon-border flex flex-col z-20 shrink-0">
-        {/* Logo — Minimal Bond Style */}
         <div className="p-5 border-b border-axon-border flex items-center gap-3">
           <AxonLogo size={40} />
           <div>
@@ -147,9 +176,7 @@ function AppLayout() {
           </div>
         </div>
 
-        <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
-
-          {/* General */}
+        <nav className="flex-1 p-4 space-y-1 overflow-y-auto" aria-label="Main navigation">
           <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest mb-2 px-3 pt-2">General</div>
 
           <NavLink to="/overview" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
@@ -166,7 +193,6 @@ function AppLayout() {
             Demo Samples
           </NavLink>
 
-          {/* Investigation */}
           <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest mb-2 px-3 pt-5">Investigation</div>
 
           <NavLink to="/wallet" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
@@ -204,7 +230,6 @@ function AppLayout() {
             Verify Report
           </NavLink>
 
-          {/* Intelligence */}
           <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest mb-2 px-3 pt-5">Intelligence</div>
 
           <NavLink to="/intel" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
@@ -221,8 +246,7 @@ function AppLayout() {
             Address Reference
           </NavLink>
 
-          {/* Future */}
-          <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest mb-2 px-3 pt-5">Future</div>
+          <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest mb-2 px-3 pt-5">Workspace</div>
 
           <NavLink to="/cases" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
             <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -231,17 +255,14 @@ function AppLayout() {
             <span className="flex-1">Cases</span>
           </NavLink>
 
-          <div className="sidebar-link opacity-40 cursor-not-allowed select-none">
-            <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+          <NavLink to="/watchlists" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
+            <svg className="w-4 h-4 shrink-0 text-axon-orange" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
             </svg>
-            <span className="flex-1">Settings</span>
-            <span className="text-[9px] bg-axon-border text-axon-text-dim px-1.5 py-0.5 rounded font-mono">SOON</span>
-          </div>
+            <span className="flex-1">Watchlists</span>
+          </NavLink>
         </nav>
 
-        {/* API Health Footer */}
         <div className="p-4 border-t border-axon-border">
           <div className="text-[10px] text-axon-text-dim font-bold uppercase tracking-wider mb-2">API Systems Health</div>
           <div className="space-y-1.5">
@@ -253,47 +274,47 @@ function AppLayout() {
                     status === null ? 'text-axon-text-dim' :
                     status ? 'text-axon-green' : 'text-red-400'
                   }`}>
-                    {status === null ? 'WAIT' : status ? 'ONLINE' : 'ERROR'}
+                    {status === null ? 'WAIT' : status ? 'ONLINE' : 'OFFLINE'}
                   </span>
                   <span className={`w-1.5 h-1.5 rounded-full ${
                     status === null ? 'bg-axon-text-dim animate-pulse' :
                     status ? 'bg-axon-green shadow-glow-green' : 'bg-red-500 shadow-glow-red'
-                  }`}></span>
+                  }`} />
                 </div>
               </div>
             ))}
           </div>
           <div className="mt-4 text-[9px] text-axon-text-dim font-mono text-center opacity-50">
-            AXON v2.0
+            AXON v3.0
           </div>
         </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Top Metrics Bar */}
-        <MetricsBar />
+        <TelemetryBar apiHealth={apiHealth} intelStats={intelStats} />
 
-        {/* Page Content */}
         <main className="flex-1 overflow-y-auto p-8 relative">
           <ErrorBoundary>
-            <Routes>
-              <Route path="/" element={<Navigate to="/wallet" replace />} />
-              <Route path="/overview" element={<Overview />} />
-              <Route path="/demo" element={<DemoSamples />} />
-              <Route path="/wallet" element={<WalletInvestigation />} />
-              <Route path="/contract" element={<ContractInvestigation />} />
-              <Route path="/bulk" element={<BulkInvestigation />} />
-              <Route path="/logs" element={<Logs />} />
-              <Route path="/verify" element={<VerifyReport />} />
-              <Route path="/intel" element={<IntelligenceDatabases />} />
-              <Route path="/address-intelligence" element={<AddressIntelligence />} />
-              <Route path="/cases" element={<Cases />} />
-              <Route path="/cases/:caseId" element={<CaseDashboard />} />
-              {/* Legacy redirects */}
-              <Route path="/graph" element={<Navigate to="/wallet" replace />} />
-              <Route path="*" element={<NotFound />} />
-            </Routes>
+            <Suspense fallback={<RouteLoader />}>
+              <Routes>
+                <Route path="/" element={<Navigate to="/wallet" replace />} />
+                <Route path="/overview" element={<Overview />} />
+                <Route path="/demo" element={<DemoSamples />} />
+                <Route path="/wallet" element={<WalletInvestigation />} />
+                <Route path="/contract" element={<ContractInvestigation />} />
+                <Route path="/bulk" element={<BulkInvestigation />} />
+                <Route path="/logs" element={<Logs />} />
+                <Route path="/verify" element={<VerifyReport />} />
+                <Route path="/intel" element={<IntelligenceDatabases />} />
+                <Route path="/address-intelligence" element={<AddressIntelligence />} />
+                <Route path="/cases" element={<Cases />} />
+                <Route path="/cases/:caseId" element={<CaseDashboard />} />
+                <Route path="/watchlists" element={<Watchlists />} />
+                <Route path="/graph" element={<Navigate to="/wallet" replace />} />
+                <Route path="*" element={<NotFound />} />
+              </Routes>
+            </Suspense>
           </ErrorBoundary>
         </main>
       </div>

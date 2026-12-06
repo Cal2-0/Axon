@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { API_BASE } from '../api/axon';
+import { API_BASE, timestampReport } from '../api/axon';
 
 export default function VerifyReport() {
   const [reportId, setReportId] = useState('');
   const [providedHash, setProvidedHash] = useState('');
   const [loading, setLoading] = useState(false);
+  const [tsLoading, setTsLoading] = useState(false);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
 
@@ -149,15 +150,56 @@ export default function VerifyReport() {
             </div>
 
             {/* Hash Display */}
-            <div className="bg-[#0a0f1a] border border-axon-border rounded-lg p-4">
-              <div className="flex items-center justify-between mb-2">
+            <div className="bg-[#0a0f1a] border border-axon-border rounded-lg p-4 space-y-3">
+              <div className="flex items-center justify-between">
                 <div className="text-[10px] font-bold text-axon-text-dim uppercase tracking-widest flex items-center gap-2">
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                   Authentic Database Hash
                 </div>
+                <div className="flex items-center gap-2 text-[10px] font-mono">
+                  <span className={`px-2 py-0.5 rounded border ${result.signature_valid === true ? 'bg-axon-green/10 text-axon-green border-axon-green/30' : 'bg-axon-card text-axon-text-dim border-axon-border'}`}>
+                    Ed25519: {result.signature_valid === true ? 'VALID' : result.signature_valid === false ? 'INVALID' : 'LEGACY RECORD'}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded border ${result.tsa_attached ? 'bg-axon-cyan/10 text-axon-cyan border-axon-cyan/30' : 'bg-axon-card text-axon-text-dim border-axon-border'}`}>
+                    RFC 3161 TSA: {result.tsa_attached ? 'ATTACHED' : 'NONE'}
+                  </span>
+                </div>
               </div>
               <div className="font-mono text-xs text-axon-cyan break-all selection:bg-axon-cyan/30">
                 {result.authentic_hash}
+              </div>
+              {result.merkle_root && (
+                <div className="text-[11px] font-mono text-axon-text-muted break-all">
+                  <span className="text-axon-text-dim">Evidence Merkle Root: </span>{result.merkle_root}
+                </div>
+              )}
+              <div className="pt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={tsLoading}
+                  onClick={async () => {
+                    setTsLoading(true);
+                    try {
+                      await timestampReport(result.report_id);
+                      const r = await fetch(`${API_BASE}/verify/${encodeURIComponent(result.report_id)}`);
+                      setResult(await r.json());
+                    } catch (err) {
+                      setError(err.message);
+                    } finally {
+                      setTsLoading(false);
+                    }
+                  }}
+                  className="axon-button px-3 py-1.5 text-xs bg-axon-cyan/10 border-axon-cyan/40 text-axon-cyan"
+                >
+                  {tsLoading ? 'Requesting TSA...' : 'Request RFC 3161 TSA Timestamp'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.open(`${API_BASE}/verify/${encodeURIComponent(result.report_id)}/bsa63`, '_blank')}
+                  className="axon-button px-3 py-1.5 text-xs bg-axon-purple/10 border-axon-purple/40 text-axon-purple"
+                >
+                  Download BSA 2023 s.63 Certificate (PDF)
+                </button>
               </div>
             </div>
 

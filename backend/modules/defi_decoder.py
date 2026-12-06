@@ -4,17 +4,21 @@ Translates raw transaction hex calldata and method IDs into human-readable narra
 Uses Openchain API (4byte directory) to decode unknown function signatures.
 """
 import asyncio
-import httpx
-from typing import List, Dict
+import logging
+from typing import Dict, List
 
-# Known common signatures to avoid API calls
-COMMON_SIGS = {
+from core.address_utils import truncate_address
+from core.http_client import http_manager
+
+logger = logging.getLogger("axon.defi_decoder")
+
+# Known common signatures to avoid unnecessary Openchain lookups
+COMMON_SIGS: Dict[str, str] = {
     "0xa9059cbb": "transfer(address,uint256)",
     "0x095ea7b3": "approve(address,uint256)",
     "0x23b872dd": "transferFrom(address,address,uint256)",
     "0xd0e30db0": "deposit()",
     "0x2e1a7d4d": "withdraw(uint256)",
-    "0x18cbafe5": "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
     "0x38ed1739": "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
     "0x7ff36ab5": "swapExactETHForTokens(uint256,address[],address,uint256)",
     "0x18cbafe5": "swapExactTokensForETH(uint256,uint256,address[],address,uint256)",
@@ -27,100 +31,92 @@ COMMON_SIGS = {
     "0xfbf9a0cd": "repayBorrow(uint256)",
 }
 
-async def _fetch_signatures(client: httpx.AsyncClient, method_ids: set) -> Dict[str, str]:
-    """Fetch function signatures from openchain.xyz"""
+_DEFI_KEYWORDS = ("swap", "deposit", "stake", "borrow", "mint", "claim", "liquidity", "pool", "burn", "bridge", "withdraw")
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+async def _fetch_signatures(method_ids: set) -> Dict[str, str]:
+    """Fetch function signatures from Openchain API in batches of 50."""
     if not method_ids:
         return {}
-    
-    signatures = {}
-    try:
-        # Join max 50 at a time
-        method_list = list(method_ids)
-        for i in range(0, len(method_list), 50):
-            chunk = method_list[i:i+50]
-            url = f"https://api.openchain.xyz/signature-database/v1/lookup?function={','.join(chunk)}"
-            res = await client.get(url, timeout=10.0)
-            if res.status_code == 200:
-                data = res.json()
-                if data.get("ok") and data.get("result", {}).get("function"):
-                    for m_id, sig_list in data["result"]["function"].items():
-                        if sig_list and len(sig_list) > 0:
-                            # Take the first one (usually most common)
-                            signatures[m_id] = sig_list[0]["name"]
-            await asyncio.sleep(0.5) # Rate limit protection
-    except Exception as e:
-        print(f"[DEFI_DECODER] Failed to fetch signatures: {e}")
-    
+
+    signatures: Dict[str, str] = {}
+    method_list = sorted(method_ids)
+    for i in range(0, len(method_list), 50):
+        chunk = method_list[i : i + 50]
+        url = f"https://api.openchain.xyz/signature-database/v1/lookup?function={','.join(chunk)}"
+        try:
+            data = await http_manager.get_json(url, provider="openchain", timeout=10.0, retries=1)
+            if isinstance(data, dict) and data.get("ok") and isinstance(data.get("result", {}).get("function"), dict):
+                for m_id, sig_list in data["result"]["function"].items():
+                    if sig_list:
+                        signatures[m_id.lower()] = sig_list[0].get("name", "Unknown Function")
+        except Exception as exc:
+            logger.warning("Openchain signature fetch failed: %s", exc)
+        if i + 50 < len(method_list):
+            await asyncio.sleep(0.25)
+
     return signatures
+
 
 async def decode_defi_interactions(transactions: List[Dict]) -> List[Dict]:
     """
-    Analyzes transactions to find DeFi interactions, decodes their calldata/methodID,
-    and returns a summary of the interactions.
+    Analyze transactions to find smart contract / DeFi interactions,
+    decode their calldata method IDs, and return human-readable summaries.
     """
-    decoded_interactions = []
+    decoded_interactions: List[Dict] = []
     unknown_methods = set()
-    
-    # 1. First pass: Collect unknown method IDs
-    for tx in transactions:
-        input_data = tx.get("input", "")
-        # Only process if there is calldata
-        if input_data and len(input_data) >= 10 and input_data != "0x":
+
+    for tx in transactions or []:
+        input_data = tx.get("input") or ""
+        if len(input_data) >= 10 and input_data != "0x":
             method_id = input_data[:10].lower()
-            if method_id not in COMMON_SIGS:
+            if method_id not in COMMON_SIGS and not tx.get("functionName"):
                 unknown_methods.add(method_id)
-                
-    # 2. Fetch unknown signatures
-    fetched_sigs = {}
-    if unknown_methods:
-        async with httpx.AsyncClient() as client:
-            fetched_sigs = await _fetch_signatures(client, unknown_methods)
-            
-    # Combine with common
+
+    fetched_sigs = await _fetch_signatures(unknown_methods) if unknown_methods else {}
     all_sigs = {**COMMON_SIGS, **fetched_sigs}
-    
-    # 3. Second pass: Build interaction narratives
-    for tx in transactions:
-        input_data = tx.get("input", "")
-        if not input_data or len(input_data) < 10 or input_data == "0x":
+
+    for tx in transactions or []:
+        input_data = tx.get("input") or ""
+        if len(input_data) < 10 or input_data == "0x":
             continue
-            
+
         method_id = input_data[:10].lower()
-        func_name = tx.get("functionName", "")
-        
-        # Determine the signature
-        signature = func_name
-        if not signature:
-            signature = all_sigs.get(method_id, "Unknown Function")
-            
-        # Try to clean the signature (e.g. transfer(address,uint256) -> transfer)
-        simple_name = signature.split('(')[0]
-        
-        # Build narrative
-        to_addr = tx.get("to", "")
-        val_eth = float(tx.get("value", 0)) / 10**18 if tx.get("value") else 0
-        
-        narrative = f"Called {simple_name} on {to_addr[:8]}..."
+        func_name = (tx.get("functionName") or "").strip()
+        signature = func_name or all_sigs.get(method_id, "Unknown Function")
+        simple_name = signature.split("(")[0].strip() or "Unknown Function"
+
+        to_addr = tx.get("to") or ""
+        try:
+            val_eth = float(tx.get("value") or 0) / 10**18
+        except (TypeError, ValueError):
+            val_eth = 0.0
+
+        narrative = f"Called {simple_name} on {truncate_address(to_addr, 8, 4) or 'contract'}"
         if val_eth > 0:
             narrative += f" with {val_eth:.4f} ETH"
-            
-        # Add to list if it's an interesting defi interaction (e.g. swap, deposit, stake, borrow)
-        defi_keywords = ["swap", "deposit", "stake", "borrow", "mint", "claim", "liquidity", "pool", "burn", "bridge"]
-        is_defi = any(kw in simple_name.lower() for kw in defi_keywords)
-        
-        if is_defi or "Data Not Available" not in signature:
-            decoded_interactions.append({
-                "hash": tx.get("hash", ""),
-                "timestamp": tx.get("timeStamp", "0"),
-                "to": to_addr,
-                "method_id": method_id,
-                "signature": signature,
-                "simple_name": simple_name,
-                "narrative": narrative,
-                "is_defi": is_defi
-            })
-            
-    # Sort by time desc
-    decoded_interactions.sort(key=lambda x: int(x["timestamp"]), reverse=True)
-    
+
+        is_defi = any(kw in simple_name.lower() for kw in _DEFI_KEYWORDS)
+        if is_defi or signature != "Unknown Function":
+            decoded_interactions.append(
+                {
+                    "hash": tx.get("hash", ""),
+                    "timestamp": str(tx.get("timeStamp") or tx.get("timestamp") or "0"),
+                    "to": to_addr,
+                    "method_id": method_id,
+                    "signature": signature,
+                    "simple_name": simple_name,
+                    "narrative": narrative,
+                    "is_defi": is_defi,
+                }
+            )
+
+    decoded_interactions.sort(key=lambda x: _safe_int(x.get("timestamp")), reverse=True)
     return decoded_interactions

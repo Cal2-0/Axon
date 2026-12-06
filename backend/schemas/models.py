@@ -1,27 +1,34 @@
 """
 Axon Backend — Pydantic Schemas for API Requests & Responses
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import List, Dict, Any, Optional
 
 # --- Requests ---
 
+_ADDR_PATTERN = r"^(0x[a-fA-F0-9]{40}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[a-zA-HJ-NP-Z0-9]{39,59}|T[a-zA-Z0-9]{33}|[1-9A-HJ-NP-Za-km-z]{32,44})$"
+
 class ScanRequest(BaseModel):
-    address: str = Field(..., pattern=r"^(0x[a-fA-F0-9]{40}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[a-zA-HJ-NP-Z0-9]{39,59}|T[a-zA-Z0-9]{33}|[1-9A-HJ-NP-Za-km-z]{32,44})$", description="Valid EVM, BTC, SOL, or TRON address")
+    address: str = Field(..., pattern=_ADDR_PATTERN, description="Valid EVM, BTC, SOL, or TRON address")
     chain_id: Optional[str] = Field("1", description="Target Chain ID (default 1 for Ethereum)")
     depth: Optional[str] = Field("quick", pattern="^(quick|deep)$")
     case_id: Optional[int] = None
-    examiner_name: Optional[str] = Field("AXON Automated Engine", description="Name of the forensic examiner")
-    agency: Optional[str] = Field("", description="Agency or Organization")
-    case_reference: Optional[str] = Field("", description="External case reference number")
+    examiner_name: Optional[str] = Field("AXON Automated Engine", max_length=120, description="Name of the forensic examiner")
+    agency: Optional[str] = Field("", max_length=120, description="Agency or Organization")
+    case_reference: Optional[str] = Field("", max_length=120, description="External case reference number")
+
+    @field_validator("address", mode="before")
+    @classmethod
+    def strip_address(cls, v: str) -> str:
+        return v.strip() if isinstance(v, str) else v
 
 class BulkScanRequest(BaseModel):
-    addresses: List[str]
+    addresses: List[str] = Field(..., min_length=1, max_length=100, description="Up to 100 addresses per batch")
     case_id: Optional[int] = None
 
 class DeepDiveRequest(BaseModel):
     entity_type: str = Field("wallet", pattern="^(wallet|contract)$")
-    evidence_context: str
+    evidence_context: str = Field(..., min_length=1, max_length=32000)
 
 # --- Responses (Matching Frontend DEMO_PROFILES structure) ---
 
@@ -45,8 +52,7 @@ class MaliciousWalletModel(BaseModel):
     tx_count: int
     counterparties: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ExchangeWalletModel(BaseModel):
     id: int
@@ -59,8 +65,7 @@ class ExchangeWalletModel(BaseModel):
     type: str
     category: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class KnownMixerModel(BaseModel):
     id: int
@@ -74,8 +79,7 @@ class KnownMixerModel(BaseModel):
     sanctioned_by: str
     risk_level: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ThreatActorModel(BaseModel):
     id: int
@@ -88,8 +92,7 @@ class ThreatActorModel(BaseModel):
     status: str
     threat_level: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # Pagination Models
 class PaginatedWallets(BaseModel):
@@ -123,8 +126,7 @@ class AddressFormatModel(BaseModel):
     notes: str
     example: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class InvestigationLogModel(BaseModel):
     id: int
@@ -140,8 +142,7 @@ class InvestigationLogModel(BaseModel):
     bulk_batch_id: Optional[str] = None
     raw_data: Optional[Dict[str, Any]]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CaseNoteModel(BaseModel):
     id: int
@@ -149,8 +150,7 @@ class CaseNoteModel(BaseModel):
     content: str
     created_at: float
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CaseEntityModel(BaseModel):
     id: int
@@ -158,8 +158,7 @@ class CaseEntityModel(BaseModel):
     investigation_log_id: int
     notes: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class UpdateCaseRequest(BaseModel):
     title: Optional[str] = None
@@ -187,8 +186,7 @@ class CaseModel(BaseModel):
     notes: Optional[List[CaseNoteModel]] = []
     entities: Optional[List[InvestigationLogModel]] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class CandidateEntityModel(BaseModel):
     id: int
@@ -200,7 +198,6 @@ class CandidateEntityModel(BaseModel):
     chain: str
     status: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 

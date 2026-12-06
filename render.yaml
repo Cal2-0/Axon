@@ -17,6 +17,12 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_API_KEY_2
+        sync: false
+      - key: BITQUERY_API_KEY
+        sync: false
+      - key: AXON_JWT_SECRET
+        sync: false
       - key: XAI_API_KEY
         sync: false
 

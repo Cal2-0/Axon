@@ -7,3 +7,5 @@ backend/venv/
 frontend/dist/
 
 backend/axon.db
+backend/.axon_signing_key.pem
+*.db-journal

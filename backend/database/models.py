@@ -118,18 +118,25 @@ class VerificationReport(Base):
     risk_score = Column(Integer, default=0)
     scan_timestamp = Column(Float, nullable=False)
     scan_depth = Column(String(20), default="quick")
+    org_id = Column(String(64), default="org_default", index=True)
+    merkle_root = Column(String(64), nullable=True)
+    tsa_token = Column(Text, nullable=True)
+    tsa_provider = Column(String(80), nullable=True)
+    tsa_timestamp = Column(Float, nullable=True)
+
 
 class Case(Base):
     __tablename__ = "cases"
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    org_id = Column(String(64), default="org_default", index=True)
     case_number = Column(String(30), unique=True, nullable=True)
     title = Column(String(200), nullable=False)
     description = Column(Text, default="")
     created_at = Column(Float, nullable=False)
     updated_at = Column(Float, nullable=True)
-    status = Column(String(20), default="Open")  # Open, Active, Closed, Archived
+    status = Column(String(20), default="Open")  # Open, Active, Review, Closed, Archived
     priority = Column(String(10), default="P2")  # P1, P2, P3
-    category = Column(String(50), default="General")  # Ransomware, Rug Pull, etc.
+    category = Column(String(50), default="General")
     tags = Column(JSON, default=list)
     assigned_to = Column(String(100), default="")
     total_entities = Column(Integer, default=0)
@@ -187,4 +194,139 @@ class AddressFormat(Base):
     example = Column(String(220), default="")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Organization(Base):
+    """Multi-tenant workspace organization."""
+    __tablename__ = "organizations"
+
+    id = Column(String(64), primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    plan = Column(String(30), default="pilot")
+    created_at = Column(Float, nullable=False)
+
+
+class User(Base):
+    """Investigator / admin user with role-based access control and OIDC mapping."""
+    __tablename__ = "users"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), default="org_default", index=True, nullable=False)
+    email = Column(String(180), unique=True, index=True, nullable=False)
+    name = Column(String(120), default="")
+    role = Column(String(20), default="analyst", nullable=False)  # admin | lead | analyst | viewer
+    password_hash = Column(String(200), default="")
+    oidc_sub = Column(String(180), nullable=True, index=True)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(Float, nullable=False)
+
+
+class ApiKeyRecord(Base):
+    """Scoped API keys bound to an organization and user."""
+    __tablename__ = "api_keys"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), default="org_default", index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
+    name = Column(String(100), default="API Key")
+    key_prefix = Column(String(20), index=True, nullable=False)
+    key_hash = Column(String(64), unique=True, index=True, nullable=False)
+    scopes = Column(JSON, default=list)
+    last_used_at = Column(Float, nullable=True)
+    revoked_at = Column(Float, nullable=True)
+    created_at = Column(Float, nullable=False)
+
+
+class CaseGraph(Base):
+    """Saved versioned investigation graph canvas states inside a case."""
+    __tablename__ = "case_graphs"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    org_id = Column(String(64), default="org_default", index=True)
+    case_id = Column(Integer, index=True, nullable=False)
+    name = Column(String(160), nullable=False)
+    state_json = Column(JSON, default=dict)
+    created_by = Column(String(120), default="analyst")
+    version = Column(Integer, default=1)
+    created_at = Column(Float, nullable=False)
+
+
+class WatchlistRule(Base):
+    """Monitored addresses and trigger conditions (`plan.md` §8.2)."""
+    __tablename__ = "watchlist_rules"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), default="org_default", index=True)
+    address = Column(String(100), index=True, nullable=False)
+    chain = Column(String(30), default="ETH")
+    label = Column(String(160), default="")
+    rule_type = Column(String(50), default="outgoing_tx")  # outgoing_tx | large_value | exchange_mixer | dormancy | sanctioned
+    threshold_usd = Column(Float, default=1000.0)
+    webhook_url = Column(String(300), default="")
+    is_active = Column(Boolean, default=True)
+    created_by = Column(String(120), default="analyst")
+    created_at = Column(Float, nullable=False)
+
+
+class WatchlistAlert(Base):
+    """Evidence-hashed alert event produced by watchlist rule evaluation."""
+    __tablename__ = "watchlist_alerts"
+
+    id = Column(String(64), primary_key=True, index=True)
+    rule_id = Column(String(64), index=True, nullable=False)
+    org_id = Column(String(64), default="org_default", index=True)
+    address = Column(String(100), index=True, nullable=False)
+    chain = Column(String(30), default="ETH")
+    tx_hash = Column(String(120), default="")
+    severity = Column(String(20), default="HIGH")
+    summary = Column(Text, default="")
+    detail = Column(JSON, default=dict)
+    evidence_hash = Column(String(64), nullable=False)
+    acknowledged = Column(Boolean, default=False)
+    created_at = Column(Float, nullable=False)
+
+
+class HistoricalPriceCache(Base):
+    """Cached historical USD prices keyed by asset + UTC day bucket."""
+    __tablename__ = "historical_price_cache"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    asset_key = Column(String(80), index=True, nullable=False)
+    day_ts = Column(Integer, index=True, nullable=False)
+    usd_price = Column(Float, nullable=False)
+    source = Column(String(60), nullable=False)
+    fetched_at = Column(Float, nullable=False)
+
+
+class EvidenceObject(Base):
+    """Immutable upstream provider responses for forensic reproducibility."""
+    __tablename__ = "evidence_objects"
+
+    id = Column(String(32), primary_key=True, index=True)
+    org_id = Column(String(64), default="org_default", index=True)
+    scan_id = Column(String(80), index=True, nullable=True)
+    provider = Column(String(50), nullable=False, index=True)
+    endpoint = Column(String(200), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    response_sha256 = Column(String(64), nullable=False, index=True)
+    raw_payload = Column(JSON, default=dict)
+    fetched_at = Column(Float, nullable=False)
+
+
+class AuditLog(Base):
+    """Append-only hash-chained audit trail."""
+    __tablename__ = "audit_log"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    org_id = Column(String(64), default="org_default", index=True)
+    action = Column(String(80), nullable=False, index=True)
+    method = Column(String(10), nullable=False)
+    path = Column(String(200), nullable=False)
+    status_code = Column(Integer, nullable=False)
+    actor = Column(String(100), default="system")
+    detail = Column(JSON, default=dict)
+    prev_hash = Column(String(64), nullable=False)
+    row_hash = Column(String(64), nullable=False, index=True)
+    ts = Column(Float, nullable=False, index=True)
+
 

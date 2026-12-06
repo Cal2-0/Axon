@@ -2,9 +2,10 @@ import json
 import math
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, func
+from sqlalchemy import Text, cast, or_
+from core.audit import verify_audit_chain
 from database.db import get_db
-from database.models import InvestigationLog
+from database.models import AuditLog, InvestigationLog
 
 router = APIRouter()
 
@@ -66,7 +67,7 @@ def search_logs(
                 or_(
                     InvestigationLog.entity_address.ilike(f"%{q}%"),
                     InvestigationLog.entity_class.ilike(f"%{q}%"),
-                    InvestigationLog.triggered_signals.ilike(f"%{q}%")
+                    cast(InvestigationLog.triggered_signals, Text).ilike(f"%{q}%"),
                 )
             )
     
@@ -137,3 +138,29 @@ def search_logs(
             log_cache.clear()
             
     return result
+
+
+@router.get("/audit")
+def list_audit_log(limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)):
+    """Return recent entries from the hash-chained append-only AuditLog."""
+    rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(limit).all()
+    return [
+        {
+            "id": r.id,
+            "action": r.action,
+            "method": r.method,
+            "path": r.path,
+            "status_code": r.status_code,
+            "actor": r.actor,
+            "prev_hash": r.prev_hash,
+            "row_hash": r.row_hash,
+            "ts": r.ts,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/audit/verify")
+def check_audit_chain(db: Session = Depends(get_db)):
+    """Verify integrity of the entire AuditLog hash chain from genesis."""
+    return verify_audit_chain(db)
