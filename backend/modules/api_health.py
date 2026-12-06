@@ -4,11 +4,13 @@ Axon Backend — Upstream API Health Monitor
 import asyncio
 import logging
 import os
+import time
 
 from core.config import get_alchemy_key, get_bitquery_key, get_etherscan_keys, get_groq_keys, get_xai_key
 from core.http_client import http_manager
 
 logger = logging.getLogger("axon.health")
+_bitquery_health_cache = {"ok": False, "expires_at": 0.0, "sig": ""}
 
 
 async def check_etherscan() -> bool:
@@ -99,11 +101,18 @@ async def check_xai() -> bool:
 
 
 async def check_bitquery() -> bool:
+    """Check Bitquery connectivity with a 10-minute cache so 30s UI polling never exhausts daily points."""
     from providers.bitquery_provider import BitqueryProvider
     provider = BitqueryProvider()
     key = await provider.get_access_token()
     if not key:
         return False
+
+    now = time.monotonic()
+    sig = key[-12:]
+    if _bitquery_health_cache["sig"] == sig and now < _bitquery_health_cache["expires_at"]:
+        return _bitquery_health_cache["ok"]
+
     endpoint = "https://streaming.bitquery.io/graphql" if (key.startswith("ory_") or key.count(".") == 2) else "https://graphql.bitquery.io"
     try:
         resp = await http_manager.post_json(
@@ -111,12 +120,17 @@ async def check_bitquery() -> bool:
             provider="default",
             headers=provider._headers(key),
             json_body={"query": "{ __typename }"},
-            timeout=8.0,
+            timeout=10.0,
             retries=0,
         )
-        return resp is not None and resp.status_code == 200
+        ok = resp is not None and resp.status_code == 200
+        if resp is not None and resp.status_code == 402:
+            logger.warning("Bitquery points quota exhausted (HTTP 402); waiting before next probe.")
+        _bitquery_health_cache.update({"ok": ok, "expires_at": now + 600.0, "sig": sig})
+        return ok
     except Exception as exc:
         logger.debug("Bitquery health check failed: %s", exc)
+        _bitquery_health_cache.update({"ok": False, "expires_at": now + 120.0, "sig": sig})
         return False
 
 
