@@ -14,16 +14,31 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 load_dotenv()
 logger = logging.getLogger("axon.db")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./axon_intel.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./axon_intel.db").strip() or "sqlite:///./axon_intel.db"
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+def _build_engine(url: str):
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False}, pool_pre_ping=True, echo=False)
+    return create_engine(url, connect_args={"connect_timeout": 5}, pool_pre_ping=True, echo=False)
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-    echo=False,
-)
+engine = _build_engine(DATABASE_URL)
+if not DATABASE_URL.startswith("sqlite"):
+    try:
+        with engine.connect() as _probe_conn:
+            _probe_conn.execute(text("SELECT 1"))
+    except Exception as _db_exc:
+        if os.getenv("AXON_STRICT_DB", "false").strip().lower() == "true":
+            raise
+        logger.critical(
+            "Configured DATABASE_URL unreachable (%s); falling back to sqlite:///./axon_intel.db. "
+            "Fix DATABASE_URL or set AXON_STRICT_DB=true to fail hard.",
+            _db_exc,
+        )
+        engine.dispose()
+        DATABASE_URL = "sqlite:///./axon_intel.db"
+        engine = _build_engine(DATABASE_URL)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
